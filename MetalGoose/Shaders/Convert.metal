@@ -119,9 +119,10 @@ inline void bilinearTaps(uint i, uint n, thread uint (&index)[4], thread float (
     weight[0] = -0.25; weight[1] = 0.75; weight[2] = 0.75; weight[3] = -0.25;
 }
 
-kernel void demagnifyBilinear(texture2d<float, access::read> magnified [[texture(0)]],
-                              texture2d<half, access::write> content [[texture(1)]],
-                              uint2 gid [[thread_position_in_grid]]) {
+template<bool isHDR>
+inline void demagnifyBilinearRun(texture2d<float, access::read> magnified,
+                                  texture2d<half, access::write> content,
+                                  uint2 gid) {
     const uint2 size = uint2(content.get_width(), content.get_height());
     if (gid.x >= size.x || gid.y >= size.y) return;
     uint ix[4], iy[4];
@@ -137,5 +138,17 @@ kernel void demagnifyBilinear(texture2d<float, access::read> magnified [[texture
         }
         q += wy[b] * row;
     }
-    content.write(half4(saturate(q)), gid);
+    content.write(half4(isHDR ? max(q, float4(0.0f)) : saturate(q)), gid);
+}
+
+kernel void demagnifyBilinear(texture2d<float, access::read> magnified [[texture(0)]],
+                              texture2d<half, access::write> content [[texture(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    demagnifyBilinearRun<false>(magnified, content, gid);
+}
+
+kernel void demagnifyBilinearHDR(texture2d<float, access::read> magnified [[texture(0)]],
+                                 texture2d<half, access::write> content [[texture(1)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    demagnifyBilinearRun<true>(magnified, content, gid);
 }

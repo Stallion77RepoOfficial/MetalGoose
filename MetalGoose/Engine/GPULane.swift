@@ -55,8 +55,11 @@ final class GPULane: @unchecked Sendable {
     fileprivate let table: any MTL4ArgumentTable
     fileprivate let reports: GPUReports
     private let device: any MTLDevice
-    private let idle = OSAllocatedUnfairLock<[Slot]>(uncheckedState: [])
-    private let residencyGeneration = OSAllocatedUnfairLock(initialState: 0)
+    private struct SlotPool {
+        var idle: [Slot] = []
+        var generation = 0
+    }
+    private let slotPool = OSAllocatedUnfairLock(uncheckedState: SlotPool())
 
     /// What one command buffer is encoded with, kept for the next once the GPU has finished with it.
     fileprivate final class Slot: @unchecked Sendable {
@@ -118,8 +121,8 @@ final class GPULane: @unchecked Sendable {
 
     /// A command buffer to encode on this lane, labelled for the GPU's error reports and captures.
     func makeCommand(_ label: String) -> GPUCommand? {
-        let generation = residencyGeneration.withLock { $0 }
-        guard let slot = idle.withLockUnchecked({ $0.popLast() }) ?? Slot(device: device) else { return nil }
+        let (reused, generation) = slotPool.withLockUnchecked { ($0.idle.popLast(), $0.generation) }
+        guard let slot = reused ?? Slot(device: device) else { return nil }
         if slot.residencyGeneration != generation {
             slot.resetResidencyToConstants()
             slot.residencyGeneration = generation
@@ -132,14 +135,11 @@ final class GPULane: @unchecked Sendable {
 
     /// Drops cached texture allocations from every slot so a stopped session releases its resources cleanly.
     func clearResidencies() {
-        let generation = residencyGeneration.withLock { state -> Int in
-            state &+= 1
-            return state
-        }
-        idle.withLockUnchecked { slots in
-            for slot in slots {
+        slotPool.withLockUnchecked { pool in
+            pool.generation &+= 1
+            for slot in pool.idle {
                 slot.resetResidencyToConstants()
-                slot.residencyGeneration = generation
+                slot.residencyGeneration = pool.generation
             }
         }
     }
@@ -152,12 +152,13 @@ final class GPULane: @unchecked Sendable {
 
     fileprivate func recycle(_ slot: Slot) {
         slot.allocator.reset()
-        let generation = residencyGeneration.withLock { $0 }
-        if slot.residencyGeneration != generation {
-            slot.resetResidencyToConstants()
-            slot.residencyGeneration = generation
+        slotPool.withLockUnchecked { pool in
+            if slot.residencyGeneration != pool.generation {
+                slot.resetResidencyToConstants()
+                slot.residencyGeneration = pool.generation
+            }
+            pool.idle.append(slot)
         }
-        idle.withLockUnchecked { $0.append(slot) }
     }
 }
 

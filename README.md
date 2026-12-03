@@ -106,16 +106,15 @@ average, against 2.1 to 2.6 ms on the fixed 120 Hz refresh, and at 54 within 1.7
 the same either way. They arrived at most 5 ms later than on the fixed refresh, and sooner at 54, 80 and 120. The presenter
 takes 0.2 to 0.5% of one CPU core more than the fixed refresh.
 
-macOS varies the refresh only for a window that covers the whole display, so it takes effect with Scale Factor
-**Fullscreen**, and anything the window server draws above it puts the display back on its fixed refresh. So the HUD and,
-with VRR on, the pointer of Align Pointer are drawn into the picture itself: measured, VRR stayed on with both, where the HUD
-as a window of its own, or the pointer as a moving layer, turned it off. The pointer then moves with the images, and over a
-picture that is not changing it is drawn again once a refresh. In a window that does not cover the display the images are
-shown on the fixed refresh, as without VRR, and measured 21 ms sooner.
+macOS varies the refresh for a window covering the display. Use Scale Factor **Fullscreen** to cover it. MetalGoose
+draws its HUD into the picture. In a smaller window, images use the fixed refresh and measured 21 ms sooner.
 
 The display shows some images about 8 ms sooner after the time they were given than the rest, in stretches that come and
-go with or without the HUD and the pointer; while it does, the images are spaced less evenly (measured: a 95th percentile
+go across runs. During these stretches, the images are spaced less evenly (measured: a 95th percentile
 of 6 to 9 ms in such runs, against about 2 ms).
+
+### HDR
+**HDR** (Display Settings) captures and presents in 16-bit extended-linear floating point (`rgba16Float`, Extended Linear Display P3 or Extended Linear sRGB) on HDR-capable displays. All GPU stages — CAS sharpening, FXAA, SMAA, MetalFX spatial upscaling, MetalFX frame interpolation, and stability blending — preserve highlights above SDR 1.0, and moving a window between HDR and SDR monitors switches capture and presentation formats automatically. Because VideoToolbox's Neural Engine frame interpolator only accepts 8-bit 4:2:0 input, HDR frame generation uses GPU (MetalFX) at 2×; 4× requires HDR off (and reports **Unavailable** while HDR is active).
 
 ### Anti-Aliasing
 Post-process anti-aliasing that runs on the final captured image, with no need
@@ -256,20 +255,19 @@ identifiers and error codes remain stable when the display language changes.
 
 ### Pointer
 
-Where the overlay is bigger than the window (a Scale Factor above 1.0x, or Fullscreen) the window is not where its picture
-is, so **Align Pointer** takes the pointer to the picture: the system pointer is kept inside the window and hidden, and
-the overlay draws one where the pointer appears in the scaled picture, so a click lands under it. While an app has taken
-the mouse for itself, to look around with, no pointer is drawn. Turn Align Pointer off to leave the system pointer alone; at 1.0x there is nothing to align.
-With VRR on, the pointer is drawn into each image rather than above it (see Variable Refresh).
+**Align Pointer** maps positions in the scaled picture to the corresponding points in the foreground game window.
+Menu positions and movement use the same scale, including for games that add up mouse movements to draw their cursor.
+When the game holds or recentres the pointer for mouse-look, MetalGoose passes that motion through at native sensitivity.
+The game and macOS control cursor appearance and visibility. A point-for-point picture or turning the option off uses native input.
+Games that poll the global cursor position directly still read its physical screen position.
 
 ### Keyboard Shortcuts
 
 | Shortcut | Action |
 |----------|--------|
 | `⌘ + ⇧ + T` | Start or stop scaling |
-| `⌘ + ⇧ + C` | Show or hide the cursor sprite |
 
-Both are global and outlive the main window, so closing it with `⌘W` leaves the
+The shortcut is global and outlives the main window, so closing it with `⌘W` leaves the
 overlay running and `⌘⇧T` still stops it. While scaling runs, the main window is put
 away; switching to MetalGoose (`⌘Tab` or the Dock) brings it back with **Stop Scaling**,
 and the HUD is hidden whenever the overlay is.
@@ -288,7 +286,7 @@ All error codes are shown as an in-app alert.
 - MG-UI-004: No display found.
 - MG-UI-005: Display ID not found for target screen.
 - MG-UI-006: Display refresh rate unavailable for target screen.
-- MG-UI-007: A global shortcut (`⌘⇧T` or `⌘⇧C`) is already registered by another app.
+- MG-UI-007: The global shortcut (`⌘⇧T`) is already registered by another app.
 
 ### Capture (MG-CAP)
 - MG-CAP-001: Target window not found by ScreenCaptureKit.

@@ -23,9 +23,6 @@ struct MotionAnalysis: Equatable {
     let width: Int
     let height: Int
 
-    /// Frame pixels that one vector stands for.
-    var span: Int { divisor * blockSize }
-
     /// The vectors that cover the image. The media engine pads its field past them, up to a multiple of four
     /// vectors, and the padding is not part of the frame.
     var vectorWidth: Int { (width + blockSize - 1) / blockSize }

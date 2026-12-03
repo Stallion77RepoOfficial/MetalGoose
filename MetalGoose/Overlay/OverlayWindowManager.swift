@@ -17,16 +17,14 @@ final class OverlayWindowManager {
         let screen: NSScreen
         /// The target window's frame in CoreGraphics coordinates.
         let windowFrame: CGRect
-        /// Whether the pointer is taken to where the picture shows the window, where the overlay is not over it point for
-        /// point.
+        /// Maps input positions from the displayed image to the target window.
         let alignsPointer: Bool
         /// Requested magnification. 1.0 overlays the target window exactly; larger values grow around
         /// the window centre and stop at the screen edges.
         let outputScale: CGFloat
         /// Ignores `outputScale` and covers the whole display.
         let fillsScreen: Bool
-        /// Whether the overlay draws the pointer as a layer of its own, or leaves it to the engine (`OverlayView`).
-        let drawsPointer: Bool
+        let prefersHDR: Bool
     }
 
     /// Whether the overlay should currently be drawing. It follows the captured app: while the user is
@@ -36,9 +34,15 @@ final class OverlayWindowManager {
     /// The overlay's size or position changed, so what it holds has to be drawn again.
     var onGeometryChange: (() -> Void)?
     /// The captured window moved, changed size or moved to a screen of a different density, or the app put windows of its
-    /// own in front of it or took them away (`coversTarget`), so the stream has to be asked for it again.
+    /// own in front of it or took them away (`windowsAboveTarget`), so the stream has to be asked for it again.
     var onTargetChanged: ((CaptureTarget, _ coveredByAppWindows: Bool) -> Void)?
-    var onDisplayChanged: ((NSScreen, DisplayRate) -> Void)?
+    var onDisplayChanged: ((NSScreen, DisplayRate, _ hdr: Bool) -> Void)?
+    var onTargetWindowChanged: ((CGWindowID) -> Void)?
+
+    private struct FollowRequest: Equatable {
+        let target: CaptureTarget
+        let covered: Bool
+    }
 
     private var window: NonActivatingWindow?
     private var view: OverlayView?
@@ -46,22 +50,27 @@ final class OverlayWindowManager {
     private var targetPID: pid_t = 0
     private var targetFrame: CGRect = .zero
     private var targetBackingScale: CGFloat = 1
-    /// What the stream was last told about the window.
-    private var followed: (target: CaptureTarget, covered: Bool)?
+    /// Tracks requested vs confirmed target-follow state sent to `WindowCaptureManager`.
+    private var followTracker = FollowTracker<FollowRequest>()
+    private var followsTopWindow = true
+    private var pendingTopWindowID: CGWindowID = 0
+    private var pendingTopWindowHits = 0
+    private static let topWindowConfirmHits = 2
     private var targetDisplayID: CGDirectDisplayID?
     private var targetDisplayRate: DisplayRate?
+    private var targetColorSpaceName: String?
     private var targetIsFrontmost = true
     private var isPresenting = false
 
     private var alignsPointer = true
     private var outputScale: CGFloat = 1
     private var fillsScreen = false
-    private var drawsPointer = true
+    private var prefersHDR = false
+    private var activeHDR = false
 
     private var activationObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var pollTimer: Timer?
-    private var cachedDisplayBounds: [CGRect] = ScreenGeometry.displayBounds
     private var screenParametersDirty = false
 
     /// How often the captured window is looked at again. Position and size come from the window
@@ -101,13 +110,9 @@ final class OverlayWindowManager {
     }
 
     func setAlignsPointer(_ enabled: Bool) {
+        guard alignsPointer != enabled else { return }
         alignsPointer = enabled
-        if window != nil { refresh() }
-    }
-
-    func setDrawsPointer(_ draws: Bool) {
-        drawsPointer = draws
-        view?.drawsPointer = draws
+        if enabled { refresh() } else { PointerAlignment.shared.stop() }
     }
 
     /// Draws at the content's resolution where the app magnified its content to the window's pixels (`OverlayView`).
@@ -139,11 +144,13 @@ final class OverlayWindowManager {
         alignsPointer = configuration.alignsPointer
         outputScale = max(1.0, configuration.outputScale)
         fillsScreen = configuration.fillsScreen
-        drawsPointer = configuration.drawsPointer
+        prefersHDR = configuration.prefersHDR
+        activeHDR = configuration.prefersHDR && ScreenGeometry.supportsHDR(of: configuration.screen)
         targetFrame = configuration.windowFrame
         targetBackingScale = configuration.screen.backingScaleFactor
         targetDisplayID = ScreenGeometry.displayID(of: configuration.screen)
         targetDisplayRate = ScreenGeometry.displayRate(of: configuration.screen)
+        targetColorSpaceName = ScreenGeometry.captureColorSpaceName(of: configuration.screen, hdr: activeHDR)
 
         let frame = outputFrame(forWindow: configuration.windowFrame, on: configuration.screen)
         // `frame` is in global coordinates. Given a screen, the window would take it as relative to that screen's origin
@@ -163,15 +170,15 @@ final class OverlayWindowManager {
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let view = OverlayView(frame: CGRect(origin: .zero, size: frame.size))
-        view.drawsPointer = drawsPointer
-        view.metalLayer.colorspace = ScreenGeometry.metalColorSpace(of: configuration.screen)
+        view.metalLayer.pixelFormat = GPUContext.pixelFormat(hdr: activeHDR)
+        view.metalLayer.wantsExtendedDynamicRangeContent = activeHDR
+        view.metalLayer.colorspace = ScreenGeometry.metalColorSpace(of: configuration.screen, hdr: activeHDR)
         window.contentView = view
         window.orderFrontRegardless()
 
         self.window = window
         self.view = view
         isPresenting = true
-        cachedDisplayBounds = ScreenGeometry.displayBounds
         screenParametersDirty = false
 
         screenObserver = NotificationCenter.default.addObserver(
@@ -179,13 +186,11 @@ final class OverlayWindowManager {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.cachedDisplayBounds = ScreenGeometry.displayBounds
                 self.screenParametersDirty = true
                 self.refresh()
             }
         }
 
-        MouseConstraintManager.shared.onPointerChange = { [weak view] fraction in view?.setPointer(fraction) }
         return view.metalLayer
     }
 
@@ -200,27 +205,37 @@ final class OverlayWindowManager {
         }
         pollTimer?.invalidate()
         pollTimer = nil
-        MouseConstraintManager.shared.stopConstraining()
-        MouseConstraintManager.shared.onPointerChange = nil
+        PointerAlignment.shared.stop()
         window?.orderOut(nil)
         window = nil
         view = nil
         targetWindowID = 0
         targetPID = 0
-        followed = nil
+        followsTopWindow = true
+        pendingTopWindowID = 0
+        pendingTopWindowHits = 0
+        prefersHDR = false
+        activeHDR = false
+        followTracker.reset()
         targetDisplayID = nil
         targetDisplayRate = nil
+        targetColorSpaceName = nil
     }
 
     /// Starts following the captured window and the app that owns it.
-    func setTarget(windowID: CGWindowID, pid: pid_t) {
+    func setTarget(windowID: CGWindowID, pid: pid_t, followsTopWindow: Bool = true) {
         targetWindowID = windowID
         targetPID = pid
+        self.followsTopWindow = followsTopWindow
+        pendingTopWindowID = 0
+        pendingTopWindowHits = 0
         // What the stream was started with: the window alone, where the overlay was created.
         let initialScreen = ScreenGeometry.screen(containing: targetFrame)
-        followed = (CaptureTarget(windowID: windowID, frame: targetFrame, backingScale: targetBackingScale,
-                                  ownerPID: pid,
-                                  colorSpaceName: initialScreen.map(ScreenGeometry.captureColorSpaceName(of:))), false)
+        let initialTarget = CaptureTarget(windowID: windowID, frame: targetFrame, backingScale: targetBackingScale,
+                                          ownerPID: pid,
+                                          colorSpaceName: initialScreen.map { ScreenGeometry.captureColorSpaceName(of: $0, hdr: activeHDR) },
+                                          hdr: activeHDR)
+        followTracker.seed(FollowRequest(target: initialTarget, covered: false))
         // Seeded from the world rather than assumed, so the overlay does not show itself over an app
         // the user never left MetalGoose for. The observer only fires on a change, and starting a
         // capture from MetalGoose's own window means the first change is the one that brings the
@@ -236,9 +251,9 @@ final class OverlayWindowManager {
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let pid = app?.processIdentifier
             MainActor.assumeIsolated {
-                guard let self, self.targetPID != 0, let pid else { return }
+                guard let self, self.targetPID != 0 else { return }
                 self.targetIsFrontmost = pid == self.targetPID
-                self.applyPresenting(self.targetIsFrontmost && self.isOnScreen())
+                if self.targetIsFrontmost { self.refresh() } else { self.applyPresenting(false) }
             }
         }
 
@@ -247,6 +262,11 @@ final class OverlayWindowManager {
             MainActor.assumeIsolated { self?.refresh() }
         }
         refresh()
+    }
+
+    func didFinishFollow(target: CaptureTarget, covered: Bool, succeeded: Bool) {
+        guard targetPID != 0 else { return }
+        followTracker.complete(FollowRequest(target: target, covered: covered), succeeded: succeeded, now: CACurrentMediaTime())
     }
 
     // MARK: - Following the target
@@ -264,31 +284,31 @@ final class OverlayWindowManager {
         (windowInfo()?[kCGWindowIsOnscreen as String] as? Bool) == true
     }
 
-    /// Whether the app has a window of its own over the captured one at a higher layer: a menu, a popup, a tooltip, a panel
-    /// or a dialog. Each is a window of its own, which a capture of the window alone does not show, and the overlay would hide
-    /// it. The windows in front of it at its own layer are its child windows — sheets, popovers, and the indicator macOS puts
-    /// on a window that is being captured — which the window's capture shows already (measured: a sheet and a child window
-    /// were in it, a popup-level window was not).
-    private func coversTarget(_ cgFrame: CGRect, layer: Int) -> Bool {
-        guard targetWindowID != 0,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], targetWindowID) as? [[String: Any]] else {
-            return false
+    /// WindowServer lists these front to back. Higher-level windows need application capture, and same-level
+    /// children such as sheets already appear in single-window capture. Both can receive a mapped click.
+    private func windowsAboveTarget(_ frame: CGRect, layer: Int, includeInputWindows: Bool) -> (windows: [TargetWindow], covered: Bool) {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], targetWindowID) as? [[String: Any]] else {
+            return ([], false)
         }
-        return list.contains { info in
+        var windows: [TargetWindow] = []
+        var covered = false
+        for info in list {
+            let higher = ((info[kCGWindowLayer as String] as? Int) ?? 0) > layer
             guard (info[kCGWindowOwnerPID as String] as? Int32) == targetPID,
-                  ((info[kCGWindowLayer as String] as? Int) ?? 0) > layer,
+                  includeInputWindows || higher,
                   ((info[kCGWindowAlpha as String] as? Double) ?? 1) > 0.01,
                   let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else {
-                return false
-            }
-            let overlap = cgFrame.intersection(CGRect(x: x, y: y, width: width, height: height))
-            return !overlap.isNull && overlap.width >= 1 && overlap.height >= 1
+                  let x = bounds["X"], let y = bounds["Y"], let w = bounds["Width"], let h = bounds["Height"] else { continue }
+            let rect = CGRect(x: x, y: y, width: w, height: h)
+            let overlap = frame.intersection(rect)
+            guard !overlap.isNull, overlap.width >= 1, overlap.height >= 1 else { continue }
+            if !includeInputWindows { return ([], true) }
+            if let id = info[kCGWindowNumber as String] as? CGWindowID { windows.append(TargetWindow(id: id, frame: rect)) }
+            if higher { covered = true }
         }
+        return (windows, covered)
     }
 
-    /// Hides or shows the overlay, and with it the pointer constraint: both only make sense while
-    /// the user is actually in the captured window.
     private func applyPresenting(_ presenting: Bool) {
         guard presenting != isPresenting else { return }
         isPresenting = presenting
@@ -297,15 +317,55 @@ final class OverlayWindowManager {
         } else {
             window?.orderOut(nil)
         }
-        MouseConstraintManager.shared.setSuspended(!presenting)
+        if !presenting { PointerAlignment.shared.stop() }
         onPresentingChange?(presenting)
     }
 
     /// Re-reads the captured window and brings the overlay into line with it.
     func refresh() {
-        guard let window, let view, let info = windowInfo(),
+        guard let window, let view, targetPID != 0 else { return }
+
+        var info = windowInfo()
+        let currentOnScreen = (info?[kCGWindowIsOnscreen as String] as? Bool) == true
+
+        // Follow when a multi-window target (e.g. game launcher -> game window) opens or promotes
+        // a new ordinary layer-0 main window while active.
+        if followsTopWindow, targetIsFrontmost,
+           let top = TargetWindowFinder.topWindow(ofProcess: targetPID),
+           top.id != targetWindowID {
+            let immediate = info == nil || !currentOnScreen
+            if immediate {
+                targetWindowID = top.id
+                pendingTopWindowID = 0
+                pendingTopWindowHits = 0
+                onTargetWindowChanged?(top.id)
+                info = windowInfo()
+            } else {
+                if pendingTopWindowID == top.id {
+                    pendingTopWindowHits += 1
+                } else {
+                    pendingTopWindowID = top.id
+                    pendingTopWindowHits = 1
+                }
+                if pendingTopWindowHits >= Self.topWindowConfirmHits {
+                    targetWindowID = top.id
+                    pendingTopWindowID = 0
+                    pendingTopWindowHits = 0
+                    onTargetWindowChanged?(top.id)
+                    info = windowInfo()
+                }
+            }
+        } else {
+            pendingTopWindowID = 0
+            pendingTopWindowHits = 0
+        }
+
+        guard let info,
               let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-              let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else { return }
+              let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else {
+            applyPresenting(false)
+            return
+        }
 
         // A window the user has switched away from is still "on screen" as far as the window server
         // is concerned, so that alone never notices they left — frontmost status is what does.
@@ -314,28 +374,7 @@ final class OverlayWindowManager {
         guard isPresenting else { return }
 
         let cgFrame = CGRect(x: x, y: y, width: width, height: height)
-        guard let screen = ScreenGeometry.screen(containing: cgFrame) else { return }
-        let id = ScreenGeometry.displayID(of: screen)
-        if id != targetDisplayID || screenParametersDirty {
-            screenParametersDirty = false
-            if let rate = ScreenGeometry.displayRate(of: screen), id != targetDisplayID || rate != targetDisplayRate {
-                targetDisplayID = id
-                targetDisplayRate = rate
-                view.metalLayer.colorspace = ScreenGeometry.metalColorSpace(of: screen)
-                onDisplayChanged?(screen, rate)
-            }
-        }
-
-        let target = CaptureTarget(windowID: targetWindowID, frame: cgFrame, backingScale: screen.backingScaleFactor,
-                                   ownerPID: targetPID, colorSpaceName: ScreenGeometry.captureColorSpaceName(of: screen))
-        let covered = coversTarget(cgFrame, layer: (info[kCGWindowLayer as String] as? Int) ?? 0)
-        if let followed, followed.target != target || followed.covered != covered {
-            onTargetChanged?(target, covered)
-        }
-        followed = (target, covered)
-        targetFrame = cgFrame
-        targetBackingScale = screen.backingScaleFactor
-
+        guard let screen = ScreenGeometry.screen(containing: cgFrame) else { PointerAlignment.shared.stop(); return }
         let frame = outputFrame(forWindow: cgFrame, on: screen)
         if window.frame != frame {
             window.setFrame(frame, display: false)
@@ -343,18 +382,43 @@ final class OverlayWindowManager {
             onGeometryChange?()
         }
 
-        // The pointer is taken to the picture where the picture is not where the window is. Where it is, the pointer is
-        // where the user sees it already.
-        let mouse = MouseConstraintManager.shared
-        guard alignsPointer, !PointerMapping.isIdentity(window: cgFrame, overlay: ScreenGeometry.cgFrame(from: frame)) else {
-            mouse.stopConstraining()
-            return
+        let effectiveHDR = prefersHDR && ScreenGeometry.supportsHDR(of: screen)
+        let colorSpaceName = ScreenGeometry.captureColorSpaceName(of: screen, hdr: effectiveHDR)
+        let id = ScreenGeometry.displayID(of: screen)
+        if id != targetDisplayID || screenParametersDirty || effectiveHDR != activeHDR || colorSpaceName != targetColorSpaceName {
+            if let rate = ScreenGeometry.displayRate(of: screen) {
+                screenParametersDirty = false
+                if id != targetDisplayID || rate != targetDisplayRate || effectiveHDR != activeHDR || colorSpaceName != targetColorSpaceName {
+                    targetDisplayID = id
+                    targetDisplayRate = rate
+                    activeHDR = effectiveHDR
+                    targetColorSpaceName = colorSpaceName
+                    onDisplayChanged?(screen, rate, effectiveHDR)
+                }
+            }
         }
-        let displays = cachedDisplayBounds
-        if mouse.isConstraining {
-            mouse.update(window: cgFrame, displays: displays)
+
+        let target = CaptureTarget(windowID: targetWindowID, frame: cgFrame, backingScale: screen.backingScaleFactor,
+                                   ownerPID: targetPID,
+                                   colorSpaceName: colorSpaceName,
+                                   hdr: effectiveHDR)
+        let output = ScreenGeometry.cgFrame(from: frame)
+        let mapping = alignsPointer ? PointerMapping(window: cgFrame, output: output) : nil
+        let above = windowsAboveTarget(cgFrame, layer: (info[kCGWindowLayer as String] as? Int) ?? 0,
+                                      includeInputWindows: mapping != nil)
+        let request = FollowRequest(target: target, covered: above.covered)
+        if followTracker.shouldSend(request, now: CACurrentMediaTime()) {
+            onTargetChanged?(target, above.covered)
+        }
+        targetFrame = cgFrame
+        targetBackingScale = screen.backingScaleFactor
+
+        if let mapping {
+            PointerAlignment.shared.update(pid: targetPID, main: TargetWindow(id: targetWindowID, frame: cgFrame),
+                                           children: above.windows, mapping: mapping, display: ScreenGeometry.cgFrame(from: screen.frame),
+                                           screenTop: frame.maxY + output.minY)
         } else {
-            mouse.startConstraining(window: cgFrame, displays: displays)
+            PointerAlignment.shared.stop()
         }
     }
 

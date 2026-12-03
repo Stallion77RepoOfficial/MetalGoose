@@ -7,9 +7,9 @@ struct EngineConfig: Equatable, Sendable {
     var upscaling = false
     var antiAliasing: AAMode = .off
     var frameGeneration: FrameGenMode = .off
-    /// Presented images per captured frame the pipeline aims for: 2, the midpoint of each pair, or 4, its quarters. What
-    /// is delivered is never more than this (`GenerationSelector`): the Neural Engine makes 4 while it can keep up, and
-    /// MetalFX, which makes the midpoint alone, never does.
+    /// Presented images per captured frame the pipeline aims for: 2, the midpoint of each pair, or 4, its quarters.
+    /// The multiplier is never downgraded (`GenerationSelector`): 4 requires the Neural Engine and reports
+    /// unavailable otherwise; 2 uses the Neural Engine or MetalFX.
     var multiplier = 1
     var vsync = true
     /// Each image presented at the moment it is due, for a panel that can vary its refresh (VRR), rather than on a fixed

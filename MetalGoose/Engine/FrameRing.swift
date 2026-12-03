@@ -30,7 +30,7 @@ struct FrameHistory: TimedFrame {
 /// entries always bracket it; the rest is headroom for captures still in flight behind the
 /// one being read.
 final class FrameRing: @unchecked Sendable {
-    static let capacity = GooseEngine.maxInFlight + 1
+    static let capacity = max(6, GooseEngine.maxInFlight + 3)
 
     private let frames = OSAllocatedUnfairLock<[FrameHistory]>(uncheckedState: [])
 
@@ -56,5 +56,15 @@ final class FrameRing: @unchecked Sendable {
 
     func clear() {
         frames.withLockUnchecked { $0.removeAll() }
+    }
+
+    func keepLatestOnly() {
+        frames.withLockUnchecked { stored in
+            if let latest = stored.last(where: { $0.validity.isValid }) {
+                stored = [latest]
+            } else {
+                stored.removeAll()
+            }
+        }
     }
 }

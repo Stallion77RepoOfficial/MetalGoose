@@ -26,6 +26,7 @@ struct BackendConfiguration: Codable, Sendable, Equatable {
     var vsync = true
     var vrr = false
     var tripleBuffering = true
+    var hdr = false
 
     init() {}
 
@@ -42,11 +43,12 @@ struct BackendConfiguration: Codable, Sendable, Equatable {
         vsync = settings.vsync
         vrr = settings.vrr
         tripleBuffering = settings.tripleBuffering
+        hdr = settings.hdr
     }
 
     enum CodingKeys: String, CodingKey {
         case scalingMethod, scaleFactor, renderScale, sharpening, frameGenMode, frameGenMultiplier
-        case aaMode, alignPointer, showMGHUD, vsync, vrr, tripleBuffering
+        case aaMode, alignPointer, showMGHUD, vsync, vrr, tripleBuffering, hdr
     }
 
     init(from decoder: Decoder) throws {
@@ -64,12 +66,20 @@ struct BackendConfiguration: Codable, Sendable, Equatable {
         vsync = try values.decodeIfPresent(Bool.self, forKey: .vsync) ?? defaults.vsync
         vrr = try values.decodeIfPresent(Bool.self, forKey: .vrr) ?? defaults.vrr
         tripleBuffering = try values.decodeIfPresent(Bool.self, forKey: .tripleBuffering) ?? defaults.tripleBuffering
+        hdr = try values.decodeIfPresent(Bool.self, forKey: .hdr) ?? defaults.hdr
     }
 
-    /// Sets MetalGoose's settings to this configuration, all or none: an option it does not know
-    /// changes nothing. Only the options that differ are set, so an unchanged one causes no work.
-    /// Triple buffering is fixed while a session runs, as MetalGoose's own toggle is.
-    @MainActor func apply(to settings: CaptureSettings, sessionRunning: Bool) throws {
+    private struct Validated {
+        let scalingMethod: ScalingMethod
+        let scaleFactor: ScaleFactor
+        let renderScale: RenderScale
+        let sharpening: Sharpening
+        let frameGenMode: FrameGenMode
+        let frameGenMultiplier: Int
+        let aaMode: AAMode
+    }
+
+    private func parsed() throws -> Validated {
         let scalingMethod = try Self.option(ScalingMethod.self, self.scalingMethod, "scalingMethod")
         let scaleFactor = try Self.option(ScaleFactor.self, self.scaleFactor, "scaleFactor")
         let renderScale = try Self.option(RenderScale.self, self.renderScale, "renderScale")
@@ -77,23 +87,46 @@ struct BackendConfiguration: Codable, Sendable, Equatable {
         guard let frameGenMode = FrameGenMode(storedValue: self.frameGenMode) else {
             throw Self.invalid("frameGenMode", FrameGenMode.self)
         }
+        let validMultipliers = FrameGenMode.mgfg1.multipliers
+        guard validMultipliers.contains(frameGenMultiplier) else {
+            throw MGError("HUB-MG-CONFIG",
+                          "frameGenMultiplier must be one of: \(validMultipliers.map(String.init).joined(separator: ", ")).")
+        }
         let aaMode = try Self.option(AAMode.self, self.aaMode, "aaMode")
+        return Validated(scalingMethod: scalingMethod, scaleFactor: scaleFactor, renderScale: renderScale,
+                         sharpening: sharpening, frameGenMode: frameGenMode,
+                         frameGenMultiplier: frameGenMultiplier, aaMode: aaMode)
+    }
+
+    /// Validates every option before any state is modified.
+    func validate() throws {
+        _ = try parsed()
+    }
+
+    /// Sets MetalGoose's settings to this configuration, all or none: an option it does not know
+    /// changes nothing. Only the options that differ are set, so an unchanged one causes no work.
+    /// Triple buffering and HDR are fixed while a session runs, matching MetalGoose's own toggles.
+    @MainActor func apply(to settings: CaptureSettings, sessionRunning: Bool) throws {
+        let validated = try parsed()
 
         func set<Value: Equatable>(_ path: ReferenceWritableKeyPath<CaptureSettings, Value>, _ value: Value) {
             if settings[keyPath: path] != value { settings[keyPath: path] = value }
         }
-        set(\.scalingMethod, scalingMethod)
-        set(\.scaleFactor, scaleFactor)
-        set(\.renderScale, renderScale)
-        set(\.sharpening, sharpening)
-        set(\.frameGenMode, frameGenMode)
-        set(\.frameGenMultiplier, frameGenMultiplier)
-        set(\.aaMode, aaMode)
+        set(\.scalingMethod, validated.scalingMethod)
+        set(\.scaleFactor, validated.scaleFactor)
+        set(\.renderScale, validated.renderScale)
+        set(\.sharpening, validated.sharpening)
+        set(\.frameGenMode, validated.frameGenMode)
+        set(\.frameGenMultiplier, validated.frameGenMultiplier)
+        set(\.aaMode, validated.aaMode)
         set(\.alignPointer, alignPointer)
         set(\.showMGHUD, showMGHUD)
         set(\.vsync, vsync)
         set(\.vrr, vrr)
-        if !sessionRunning { set(\.tripleBuffering, tripleBuffering) }
+        if !sessionRunning {
+            set(\.tripleBuffering, tripleBuffering)
+            set(\.hdr, hdr)
+        }
     }
 
     private static func option<Option: SettingOption>(_ type: Option.Type, _ raw: String, _ name: String) throws -> Option {
@@ -175,7 +208,7 @@ struct BackendMetrics: Encodable {
 
 struct BackendStatus: Encodable {
     let backend = "MetalGoose"
-    let version = "1.2.5-goosehub.2"
+    let version = "\(BackendBuildVersion.marketing)-goosehub.2"
     let architecture = "arm64"
     let minimumMacOS = "27.0"
     let screenRecordingGranted: Bool

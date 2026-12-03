@@ -74,7 +74,7 @@ struct ContentView: View {
             .padding()
         }
         .frame(minWidth: 200)
-        .disabled(!permissionsGranted || controller.isTransitioning)
+        .disabled(controller.isTransitioning)
         .navigationTitle("MetalGoose")
     }
 
@@ -141,6 +141,11 @@ struct ContentView: View {
                 if settings.frameGenMode != .off {
                     SliderRow(label: "Multiplier", value: $settings.frameGenMultiplier,
                               values: settings.frameGenMode.multipliers)
+                    if settings.hdr && settings.effectiveMultiplier > 2 {
+                        Text("4× frame generation requires HDR off.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
 
@@ -164,6 +169,8 @@ struct ContentView: View {
                 ToggleRow(label: "VSync", isOn: $settings.vsync)
                 ToggleRow(label: "VRR", isOn: $settings.vrr)
                 ToggleRow(label: "Triple Buffering", isOn: $settings.tripleBuffering)
+                    .disabled(controller.isActive)
+                ToggleRow(label: "HDR", isOn: $settings.hdr)
                     .disabled(controller.isActive)
             }
 

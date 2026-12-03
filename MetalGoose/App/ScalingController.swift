@@ -29,12 +29,10 @@ final class ScalingController: ObservableObject {
     private let permissions: PermissionManager
     private let session: ScalingSession
 
-    private var engineCreationFailed = false
     private var countdownTimer: Timer?
     private var updateObserver: AnyCancellable?
 
     private var lastHotkeyTime: CFTimeInterval = 0
-    private var lastCursorHotkeyTime: CFTimeInterval = 0
 
     /// Set by the view once it has a window, so the controller can hide and restore it without
     /// guessing which window is the right one from its title.
@@ -52,29 +50,15 @@ final class ScalingController: ObservableObject {
             if state.blocksScalingStart { self?.cancelCountdown() }
         }
 
-        // Both hotkeys are global and deliberately outlive the window. Closing it with Cmd+W leaves
-        // the overlay and the capture running, and tearing the hotkeys down with the window left no
-        // way to stop either: no window to click Stop in, and Cmd+Shift+T dead. They cost nothing
-        // while the process lives and die with it.
-        //
-        // A shortcut another app already holds cannot be shared, and failing silently would leave a
-        // key that does nothing and no way to learn why, so it is reported.
-        var unavailable: [String] = []
+        // The start/stop shortcut stays available after the settings window closes.
         if !GlobalHotkeyManager.shared.register(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(cmdKey | shiftKey), handler: { [weak self] in
             Task { @MainActor in self?.hotkeyToggle() }
-        }) { unavailable.append("⌘⇧T") }
-        if !GlobalHotkeyManager.shared.register(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey), handler: { [weak self] in
-            Task { @MainActor in self?.hotkeyToggleCursor() }
-        }) { unavailable.append("⌘⇧C") }
-        if !unavailable.isEmpty { alertMessage = MGError.shortcutUnavailable(unavailable).message }
+        }) { alertMessage = MGError.shortcutUnavailable(["⌘⇧T"]).message }
 
-        // The pointer is hidden system-wide while a constraint is on, and a hidden cursor outlives the
-        // process, so that part is undone synchronously on the way out; the rest of the teardown is
-        // idempotent.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                MouseConstraintManager.shared.stopConstraining()
+                PointerAlignment.shared.stop()
                 self?.stop()
             }
         }
@@ -104,13 +88,6 @@ final class ScalingController: ObservableObject {
         guard now - lastHotkeyTime >= 0.4 else { return }
         lastHotkeyTime = now
         toggle()
-    }
-
-    private func hotkeyToggleCursor() {
-        let now = CACurrentMediaTime()
-        guard now - lastCursorHotkeyTime >= 0.3 else { return }
-        lastCursorHotkeyTime = now
-        MouseConstraintManager.shared.toggleCursorSpriteVisible()
     }
 
     func toggle() {
@@ -193,12 +170,7 @@ final class ScalingController: ObservableObject {
             }
             phase = .active
         } catch let error as MGError {
-            if error.code.hasPrefix("MG-ENG-") && !session.isEngineInitialized {
-                if !engineCreationFailed { fail(error) }
-                engineCreationFailed = true
-            } else {
-                fail(error)
-            }
+            fail(error)
         } catch {
             fail(MGError("MG-CAP-002", error.localizedDescription))
         }
@@ -207,9 +179,9 @@ final class ScalingController: ObservableObject {
     // MARK: - Stopping
 
     func stop() {
-        MouseConstraintManager.shared.stopConstraining()
         cancelCountdown()
         guard isActive, !isTransitioning else { return }
+        PointerAlignment.shared.stop()
         isTransitioning = true
         Task {
             defer { isTransitioning = false }

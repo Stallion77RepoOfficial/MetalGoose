@@ -16,19 +16,11 @@ struct HUDInfo: Equatable {
     var vrr = String(localized: "Off")
 }
 
-@MainActor
-final class HUDModel: ObservableObject {
-    @Published var stats = PipelineStats()
-    @Published var info = HUDInfo()
-}
-
 struct HUDView: View {
-    @ObservedObject var model: HUDModel
+    let stats: PipelineStats
+    let info: HUDInfo
 
     var body: some View {
-        let stats = model.stats
-        let info = model.info
-
         VStack(alignment: .leading, spacing: 4) {
             // No icon: the overlay attaches to whatever window was picked, and the name is the whole label.
             Text("MetalGoose")

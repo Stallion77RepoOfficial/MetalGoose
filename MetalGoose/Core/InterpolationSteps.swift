@@ -2,7 +2,7 @@ import Foundation
 
 /// How many steps a pair of captures is cut into by interpolation: 2 gives the midpoint, 4 its quarters.
 ///
-/// Four steps are three images per pair instead of one, and the Neural Engine takes about three times as long for the
+/// Four steps are three images per pair instead of one, and the Neural Engine takes about 2.7 times as long for the
 /// three as for the one. The steps asked for are the steps made: what the time between captures decides is the size the
 /// Neural Engine works at (`GenerationSelector`), and where even the coarsest is too slow, a pair the engine is still busy
 /// with goes by without its images.

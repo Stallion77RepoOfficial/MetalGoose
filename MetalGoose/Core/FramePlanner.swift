@@ -79,6 +79,34 @@ enum FramePlanner {
         }
     }
 
+    /// Prevents presentation timestamps from stepping backwards when `delay` suddenly rises
+    /// (for example when frame generation starts). Holds `lastPresented` until the timeline catches up.
+    static func monotonic<F: TimedFrame>(_ plan: PresentationPlan, in frames: [F],
+                                         after lastPresented: PresentedImage?) -> PresentationPlan {
+        guard let last = lastPresented, let candidate = image(of: plan, in: frames) else { return plan }
+        let epsilon = 1e-6
+        if candidate.time >= last.time - epsilon { return plan }
+
+        switch last {
+        case .captured(let timestamp):
+            if let index = frames.firstIndex(where: { abs($0.timestamp - timestamp) <= epsilon }) {
+                return .captured(index)
+            }
+        case .interpolated(let previous, let next, let phase):
+            if let index = (0..<(frames.count - 1)).first(where: {
+                abs(frames[$0].timestamp - previous) <= epsilon && abs(frames[$0 + 1].timestamp - next) <= epsilon
+            }) {
+                let isQuarter = abs((phase * 4).rounded() - phase * 4) < 1e-3 && abs(phase - 0.5) > 1e-3
+                let steps = isQuarter ? InterpolationSteps.quarters : InterpolationSteps.halves
+                let step = max(1, min(steps - 1, Int((phase * Double(steps)).rounded())))
+                return .interpolated(previous: index, next: index + 1, step: step, steps: steps)
+            }
+        }
+
+        let index = frames.firstIndex(where: { $0.timestamp >= last.time - epsilon }) ?? (frames.count - 1)
+        return .captured(index)
+    }
+
     // MARK: - Interpolation
 
     /// A pair offers `steps + 1` images: `previous` at position 0, the generated ones at k/steps and `next` at
@@ -106,13 +134,6 @@ enum FramePlanner {
     static func interpolationDelay(captureInterval: CFTimeInterval, generationLatency: CFTimeInterval,
                                    steps: Int = 2) -> CFTimeInterval {
         (1 - firstImageStart(steps: steps)) * captureInterval + generationLatency
-    }
-
-    /// When the first image of a pair is first wanted on the screen: when the clock, `delay` behind real time, is
-    /// `firstImageStart` of the way from `previous` to `next`. For a pair a capture interval long it is the delay's generation
-    /// latency after `next` arrived; for a pair shorter than the interval, later than that, and for a longer one, sooner.
-    static func firstImageWanted(previous: CFTimeInterval, next: CFTimeInterval, delay: CFTimeInterval, steps: Int) -> CFTimeInterval {
-        previous + firstImageStart(steps: steps) * (next - previous) + delay
     }
 
     /// When the last generated image of a pair reaches its own phase (`(steps - 1) / steps`):

@@ -8,8 +8,9 @@ import SwiftUI
 /// with each image, and goes with the overlay when the user is in another app.
 @MainActor
 final class HUDController {
-    private let model = HUDModel()
-    private lazy var renderer = ImageRenderer(content: HUDView(model: model))
+    private var stats = PipelineStats()
+    private var info = HUDInfo()
+    private lazy var renderer = ImageRenderer(content: HUDView(stats: stats, info: info))
     private var engine: GooseEngine?
     private var scale: CGFloat = 1
     private let margin: CGFloat = 20
@@ -17,9 +18,11 @@ final class HUDController {
     var isShowing: Bool { engine != nil }
 
     /// At `scale` pixels a point: the overlay's.
-    func show(scale: CGFloat, engine: GooseEngine) {
+    func show(scale: CGFloat, engine: GooseEngine, stats: PipelineStats, info: HUDInfo) {
         self.engine = engine
         self.scale = scale
+        self.stats = stats
+        self.info = info
         render()
     }
 
@@ -30,8 +33,8 @@ final class HUDController {
     }
 
     func update(stats: PipelineStats, info: HUDInfo) {
-        model.stats = stats
-        model.info = info
+        self.stats = stats
+        self.info = info
         render()
     }
 
@@ -40,7 +43,7 @@ final class HUDController {
     /// new values at once in 0.4 to 0.6 ms on the main thread, where a new renderer took 5 to 15, measured.
     private func render() {
         guard let engine else { return }
-        renderer.content = HUDView(model: model)
+        renderer.content = HUDView(stats: stats, info: info)
         renderer.scale = scale
         engine.setHUD(renderer.cgImage, origin: CGPoint(x: margin * scale, y: margin * scale))
     }

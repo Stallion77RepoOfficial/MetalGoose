@@ -38,3 +38,6 @@ jobs:
             -configuration "${{ matrix.configuration }}" \
             -derivedDataPath "$RUNNER_TEMP/MetalGooseDerivedData" \
             CODE_SIGNING_ALLOWED=NO
+      - name: Test
+        if: matrix.configuration == 'Release'
+        run: python3 Tests/run.py --allow-no-gpu

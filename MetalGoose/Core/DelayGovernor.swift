@@ -18,7 +18,7 @@ struct DelayGovernor {
     /// is given back over a fifth of a second, and no motion on the screen is 5% off for long enough to read as anything.
     static let catchUp = 0.05
 
-    private(set) var value: CFTimeInterval = 0
+    private var value: CFTimeInterval = 0
     private var updated: CFTimeInterval = 0
 
     /// The delay to use now, given the one that is needed.

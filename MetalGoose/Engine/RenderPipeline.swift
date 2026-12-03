@@ -38,6 +38,7 @@ final class RenderPipeline: @unchecked Sendable {
     private var alignmentCache = AlignmentCache()
     private var frameScratch: [FrameHistory] = []
     private var timelineScratch: [ScheduledCapture] = []
+    private var deliveryScratch: [CFTimeInterval] = []
     /// The time between refreshes, from the link's own target times: the panel's nominal rate is a whole number, and 59.94 Hz
     /// read as 60 would slide the grid a millisecond a second.
     private var refreshInterval = IntervalFilter()
@@ -46,14 +47,14 @@ final class RenderPipeline: @unchecked Sendable {
     private var spatialScaler: (any MTL4FXSpatialScaler)?
     private var upscaled: (any MTLTexture)?
 
-    /// What the screen is showing now. A callback whose image is the one already there does not
-    /// draw at all: the layer keeps its contents, so presenting the same pixels again would cost a
-    /// full pass over the drawable and a recomposite by the window server for nothing.
-    private var lastPresented: PresentedImage?
+    /// Kept ahead of asynchronous display feedback so consecutive ticks cannot submit the same image.
+    /// PresentationCounter requests a retry if the compositor drops the latest submission.
+    private var lastSubmitted: PresentedImage?
 
-    /// Set from any thread when the overlay changes shape or reappears: the drawable then has to
-    /// be filled again even though no new image has arrived.
-    private let redrawRequested = OSAllocatedUnfairLock(initialState: true)
+    /// A resize or focus change can arrive while a drawable is being encoded. Acknowledge only
+    /// the generation used for that drawable so the later request survives for the next tick.
+    private let redrawGeneration = OSAllocatedUnfairLock(initialState: UInt64(1))
+    private var drawnGeneration: UInt64 = 0
 
     private let pacing = OSAllocatedUnfairLock(initialState: PacingTracker())
 
@@ -64,7 +65,6 @@ final class RenderPipeline: @unchecked Sendable {
     /// What was drawn over the image on screen (`OverlayGraphics`), and when the last image, and the last new one, were
     /// committed.
     private var drawnHUD: Int?
-    private var drawnPointer: CGPoint?
     private var lastCommit: CFTimeInterval = 0
     private var lastNewImageCommit: CFTimeInterval = 0
 
@@ -76,7 +76,7 @@ final class RenderPipeline: @unchecked Sendable {
     }
 
     func requestRedraw() {
-        redrawRequested.withLock { $0 = true }
+        redrawGeneration.withLock { $0 &+= 1 }
     }
 
     /// Drops what the render side holds. The next callback starts from nothing.
@@ -94,14 +94,13 @@ final class RenderPipeline: @unchecked Sendable {
         shared.scheduleDelay.withLock { $0 = 0 }
         refreshInterval.reset()
         lastTarget = 0
-        lastPresented = nil
+        lastSubmitted = nil
         requestRedraw()
         pacing.withLock { $0.reset() }
         presentations.reset()
         windowStart = 0
         windowBusyStart = gpu.busyTime
         drawnHUD = nil
-        drawnPointer = nil
         lastCommit = 0
         lastNewImageCommit = 0
     }
@@ -189,25 +188,35 @@ final class RenderPipeline: @unchecked Sendable {
         }
         let generation = config.generatesFrames ? shared.generation.withLock { $0 } : .nothing
         let delay = scheduleDelay(for: generation, frames: frameScratch, now: now, refreshPeriod: refreshPeriod)
-        let plan = FramePlanner.plan(timelineScratch, PlanningInput(multiplier: generation.multiplier, sampleTime: now, delay: delay))
+        let rawPlan = FramePlanner.plan(timelineScratch, PlanningInput(multiplier: generation.multiplier, sampleTime: now, delay: delay))
+        let plan = FramePlanner.monotonic(rawPlan, in: timelineScratch, after: lastSubmitted)
 
         publishRates(now: now, displayRate: displayRate)
 
         guard let planned = FramePlanner.image(of: plan, in: timelineScratch) else { return isActiveWindow() }
-        let graphics = shared.graphics.snapshot(includesPointer: config.variableRefresh)
+        let graphics = shared.graphics.snapshot()
         let panelPeriod = displayRate.maximum > 0 ? 1 / Double(displayRate.maximum) : 1.0 / 60
-        let redraw = redrawRequested.withLock { $0 } || redrawsGraphics(graphics, now: now, period: panelPeriod)
-        guard planned != lastPresented || redraw else { return isActiveWindow() }
+        let geometryGeneration = redrawGeneration.withLock { $0 }
+        let redraw = geometryGeneration != drawnGeneration || redrawsGraphics(graphics, now: now, period: panelPeriod)
+            || presentations.retryDue(at: now)
+        guard planned != lastSubmitted || redraw else { return isActiveWindow() }
 
-        let content = realize(plan, frames: frameScratch)
+        var content = realize(plan, frames: frameScratch)
         guard content.isValid else { return isActiveWindow() }
+        if let last = lastSubmitted, content.image.time < last.time - 1e-6 {
+            guard redraw, let holdIndex = frameScratch.firstIndex(where: { $0.presentationTime >= last.time - 1e-6 }) else {
+                return isActiveWindow()
+            }
+            content = realize(.captured(holdIndex), frames: frameScratch)
+            guard content.isValid else { return isActiveWindow() }
+        }
 
         // The planned image is not always the one that came out: a midpoint that has not been made yet —
         // the motion for the pair is still being measured — falls back to a capture. Remembering the
         // *plan* as shown would never try again once the image arrives, and presenting the fallback
         // over and over would redraw what is already on screen, so only the realised image counts. The
         // command buffer is made only now: a callback that waits for an image used to commit an empty one.
-        guard content.image != lastPresented || redraw, let drawable = acquire(),
+        guard content.image != lastSubmitted || redraw, let drawable = acquire(),
               let command = gpu.render.makeCommand("MetalGoose present") else { return isActiveWindow() }
 
         // The captures are written on the capture lane, and their slots are not written again until this has run.
@@ -237,11 +246,10 @@ final class RenderPipeline: @unchecked Sendable {
 
         // A redraw of the image already on screen — the overlay changed shape, or what is drawn over it — is not a new
         // generated image.
-        let isNewImage = content.image != lastPresented
-        lastPresented = content.image
-        redrawRequested.withLock { $0 = false }
+        let isNewImage = content.image != lastSubmitted
+        lastSubmitted = content.image
+        drawnGeneration = geometryGeneration
         drawnHUD = graphics.hudGeneration
-        drawnPointer = graphics.pointer?.fraction
         lastCommit = now
         if isNewImage { lastNewImageCommit = now }
 
@@ -251,18 +259,21 @@ final class RenderPipeline: @unchecked Sendable {
         let referenceValidity = content.referenceValidity
         let generated = content.isGenerated
         let drawableSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
-        let epoch = presentations.epoch
+        let submission = presentations.submit(content.image)
         let counterEpoch = shared.stats.withLock { $0.counterEpoch }
         let capacity = max(8, Int((Double(displayRate.maximum) * EngineShared.measurementWindow).rounded()))
         drawable.addPresentedHandler { [shared, pacing, presentations] presented in
-            // Zero means the system could not say when it reached the screen.
             let time = presented.presentedTime
-            guard time > 0, validity.isValid, referenceValidity?.isValid != false else { return }
+            guard time > 0 else {
+                presentations.dropped(submission, at: CACurrentMediaTime())
+                return
+            }
+            guard validity.isValid, referenceValidity?.isValid != false else { return }
             let latency = Float((time - source) * 1000)
             shared.stats.withLock {
                 guard $0.counterEpoch == counterEpoch,
-                      presentations.record(epoch: epoch, isNewImage: isNewImage, isGenerated: generated) else { return }
-                if isNewImage {
+                      let firstDisplay = presentations.presented(submission, isGenerated: generated) else { return }
+                if firstDisplay {
                     pacing.withLock { $0.record(time, capacity: capacity) }
                     $0.outputFrameCount += 1
                     if generated { $0.generatedFrameCount += 1 }
@@ -293,11 +304,11 @@ final class RenderPipeline: @unchecked Sendable {
     /// Where new images keep coming, each carries it as it is when it is drawn, and a pass of its own would only crowd the
     /// panel between them; where none has come for `stillAfter`, it is, once a refresh at the most.
     private func redrawsGraphics(_ graphics: OverlayGraphics.Snapshot, now: CFTimeInterval, period: CFTimeInterval) -> Bool {
-        guard graphics.hudGeneration != drawnHUD || graphics.pointer?.fraction != drawnPointer else { return false }
+        guard graphics.hudGeneration != drawnHUD else { return false }
         return now >= max(lastNewImageCommit + Self.stillAfter, lastCommit + period)
     }
 
-    /// How long without a new image before the HUD or the pointer is drawn again on its own: below 20 images a second.
+    /// How long without a new image before the HUD is drawn again on its own: below 20 images a second.
     private static let stillAfter: CFTimeInterval = 0.05
 
     // MARK: - Realising a plan
@@ -316,12 +327,18 @@ final class RenderPipeline: @unchecked Sendable {
             return 0
         }
         let steps = InterpolationSteps.steps(for: generation.multiplier)
-        let deliveryDelay = Self.delivery(of: frames)
+        let deliveryDelay = delivery(of: frames)
+        let captureInterval = shared.captureInterval.withLock { $0.value }
+        // Keep the schedule delay inside the retained FrameRing / GeneratedImages window so transient
+        // delivery or latency spikes never push the clock past evicted pairs.
+        let maxSafeDelay = captureInterval > 0
+            ? max(0.035, (Double(FrameRing.capacity - 2) - 0.5) * captureInterval)
+            : 0.25
         // The engines measure their latency from a capture's arrival; the schedule runs on the compositor's times, which
         // are earlier by how long the capture took to be delivered.
         let latency = generation.latency + deliveryDelay
-        var needed = FramePlanner.interpolationDelay(captureInterval: shared.captureInterval.withLock { $0.value },
-                                                     generationLatency: latency, steps: steps)
+        var needed = min(maxSafeDelay, FramePlanner.interpolationDelay(captureInterval: captureInterval,
+                                                                      generationLatency: latency, steps: steps))
         if let beat = cadence.beat(refreshPeriod: refreshPeriod),
            let callbacks = callbackPhase.offset(period: refreshPeriod),
            let captures = capturePhase.offset(period: refreshPeriod) {
@@ -333,14 +350,15 @@ final class RenderPipeline: @unchecked Sendable {
                 && abs(alignmentCache.refreshPeriod - refreshPeriod) < 0.0001
                 && now - alignmentCache.computedAt < 0.1
             if cached, let currentAligned = alignedDelay {
-                needed = currentAligned
+                needed = min(maxSafeDelay, currentAligned)
             } else if let aligned = ScheduleAlignment.delay(captureInterval: beat, generationLatency: latency, steps: steps,
                                                             phase: phase, refreshPeriod: refreshPeriod,
                                                             current: alignedDelay) {
-                alignedDelay = aligned
+                let bounded = min(maxSafeDelay, aligned)
+                alignedDelay = bounded
                 alignmentCache = AlignmentCache(beat: beat, steps: steps, latency: latency, phase: phase,
                                                 refreshPeriod: refreshPeriod, computedAt: now)
-                needed = aligned
+                needed = bounded
             } else {
                 alignedDelay = nil
                 alignmentCache = AlignmentCache()
@@ -349,7 +367,7 @@ final class RenderPipeline: @unchecked Sendable {
             alignedDelay = nil
             alignmentCache = AlignmentCache()
         }
-        let applied = delay.apply(needed, now: now)
+        let applied = min(maxSafeDelay, delay.apply(needed, now: now))
         shared.scheduleDelay.withLock { $0 = max(0, applied - deliveryDelay) }
         return applied
     }
@@ -367,7 +385,7 @@ final class RenderPipeline: @unchecked Sendable {
     }
 
     /// How long after the compositor showed them the captures reached the pipeline, the median of those held.
-    private static func delivery(of frames: [FrameHistory]) -> CFTimeInterval {
+    private func delivery(of frames: [FrameHistory]) -> CFTimeInterval {
         switch frames.count {
         case 0: return 0
         case 1: return frames[0].timestamp - frames[0].presentationTime
@@ -395,8 +413,12 @@ final class RenderPipeline: @unchecked Sendable {
             if b > c { swap(&b, &c) }
             return c
         default:
-            let delays = frames.map { $0.timestamp - $0.presentationTime }.sorted()
-            return delays[delays.count / 2]
+            deliveryScratch.removeAll(keepingCapacity: true)
+            for frame in frames {
+                deliveryScratch.append(frame.timestamp - frame.presentationTime)
+            }
+            deliveryScratch.sort()
+            return deliveryScratch[deliveryScratch.count / 2]
         }
     }
 
@@ -450,7 +472,7 @@ final class RenderPipeline: @unchecked Sendable {
     /// MetalFX only writes private textures, and a drawable is not one, so the scaled image is
     /// built in a texture of our own and then copied across. A blit does that at memory speed;
     /// the render pass is kept for the cases that need resampling — a drawable smaller than the
-    /// capture, or scaling off with an overlay that is not the capture's size — and for an image with the HUD or the pointer
+    /// capture, or scaling off with an overlay that is not the capture's size — and for an image with the HUD
     /// over it, which the pass draws after the picture without reading the drawable back.
     /// Content an app drew at half the window's pixels and showed as blocks (`magnification`) is shown so again where the
     /// drawable is twice its size and nothing scales it up, as the app's own window showed it; the bilinear present made it
@@ -465,11 +487,17 @@ final class RenderPipeline: @unchecked Sendable {
         // drawable: MetalFX covers the whole gap and the copy stays 1:1 instead of bilinearly
         // stretching on top of the upscale. The overlay frame is capped at the screen, so the
         // drawable is bounded by the panel and can never approach Metal's texture limit.
-        if upscaling, growsInBothDimensions, !sameSize {
+        let format = target.pixelFormat
+        let isHDR = format == .rgba16Float
+        // During an async HDR↔SDR display switch, old-format frames left in the ring must skip MetalFX
+        // (which requires identical input/output formats) and go through the render pass instead.
+        if upscaling, growsInBothDimensions, !sameSize, content.pixelFormat == format {
             if let output = gpu.ensureTexture(&upscaled, width: target.width, height: target.height,
+                                              pixelFormat: format,
                                               usage: [.shaderRead, .shaderWrite, .renderTarget]),
                let scaler = gpu.ensureSpatialScaler(&spatialScaler, inputWidth: content.width, inputHeight: content.height,
-                                                    outputWidth: target.width, outputHeight: target.height) {
+                                                    outputWidth: target.width, outputHeight: target.height,
+                                                    pixelFormat: format) {
                 gpu.encodeUpscale(scaler, from: content, to: output, on: command)
                 source = output
             } else {
@@ -478,44 +506,38 @@ final class RenderPipeline: @unchecked Sendable {
         }
 
         // The drawable is made resident by its layer's own residency set (`RenderDriver`), not by the command buffer.
-        if source.width == target.width, source.height == target.height, graphics.hud == nil, graphics.pointer == nil {
-            guard let pass = command.makeComputePass() else { return false }
+        if source.width == target.width, source.height == target.height, source.pixelFormat == target.pixelFormat,
+           graphics.hud == nil {
+            guard let pass = command.computePass() else { return false }
             pass.copy(from: source, toDrawable: target)
-            pass.endEncoding()
         } else {
             // Every pixel is drawn, so what was there is not read back.
             guard let pass = command.makeRenderPass(target: target, isDrawable: true) else { return false }
             let asBlocks = magnification == .nearest && source.width * 2 == target.width && source.height * 2 == target.height
-            pass.setRenderPipelineState(asBlocks ? gpu.pipelines.presentNearest : gpu.pipelines.present)
+            pass.setRenderPipelineState(
+                asBlocks
+                    ? (isHDR ? gpu.pipelines.presentNearestHDR : gpu.pipelines.presentNearest)
+                    : (isHDR ? gpu.pipelines.presentHDR : gpu.pipelines.present))
             pass.setFragmentTexture(source, index: 0)
             pass.drawFullTarget()
-            drawGraphics(graphics, in: pass, target: target)
+            drawGraphics(graphics, in: pass, target: target, command: command)
             pass.endEncoding()
         }
         return true
     }
 
-    /// Draws the HUD and the pointer over the picture `pass` has drawn, a pixel of theirs to a pixel of the drawable's.
-    private func drawGraphics(_ graphics: OverlayGraphics.Snapshot, in pass: RenderPass, target: any MTLTexture) {
-        var sprites: [(sprite: OverlayGraphics.Sprite, at: CGPoint)] = []
-        if let hud = graphics.hud { sprites.append((hud.sprite, hud.origin)) }
-        if let pointer = graphics.pointer {
-            sprites.append((pointer.sprite, CGPoint(x: pointer.fraction.x * CGFloat(target.width),
-                                                    y: pointer.fraction.y * CGFloat(target.height))))
-        }
-        guard !sprites.isEmpty else { return }
-        pass.setRenderPipelineState(gpu.pipelines.sprite)
+    private func drawGraphics(_ graphics: OverlayGraphics.Snapshot, in pass: RenderPass, target: any MTLTexture,
+                              command: GPUCommand) {
+        guard let hud = graphics.hud else { return }
+        command.retain(hud.lease)
+        pass.setRenderPipelineState(target.pixelFormat == .rgba16Float ? gpu.pipelines.spriteHDR : gpu.pipelines.sprite)
         let width = Float(target.width), height = Float(target.height)
-        for (sprite, point) in sprites {
-            // On whole pixels, so that the image is sampled at its texels' centres and stays sharp.
-            let left = Float((point.x - sprite.anchor.x).rounded())
-            let top = Float((point.y - sprite.anchor.y).rounded())
-            var rect = SIMD4<Float>(left / width, top / height,
-                                    (left + Float(sprite.texture.width)) / width, (top + Float(sprite.texture.height)) / height)
-            pass.setFragmentTexture(sprite.texture, index: 0)
-            pass.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            pass.drawFullTarget()
-        }
+        let left = Float(hud.origin.x.rounded()), top = Float(hud.origin.y.rounded())
+        var rect = SIMD4<Float>(left / width, top / height,
+                                (left + Float(hud.texture.width)) / width, (top + Float(hud.texture.height)) / height)
+        pass.setFragmentTexture(hud.texture, index: 0)
+        pass.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        pass.drawFullTarget()
     }
 
     // MARK: - Statistics

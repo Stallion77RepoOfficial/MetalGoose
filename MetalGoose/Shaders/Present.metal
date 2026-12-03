@@ -31,7 +31,7 @@ fragment half4 present_fragment_nearest(PresentVertex in [[stage_in]],
     return image.sample(s, in.texCoord);
 }
 
-// An image drawn over the picture in the drawable, the HUD or the pointer: `rect` is where it goes, its left, top, right
+// The HUD image drawn over the picture in the drawable: `rect` is where it goes, its left, top, right
 // and bottom edges as fractions of the target from the top-left corner. The image is premultiplied, and blended over what
 // is there.
 
@@ -55,4 +55,13 @@ fragment half4 sprite_fragment(SpriteVertex in [[stage_in]],
                                texture2d<half> image [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     return image.sample(s, in.texCoord);
+}
+
+fragment half4 sprite_fragment_hdr(SpriteVertex in [[stage_in]],
+                                   texture2d<half> image [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    const half4 tex = image.sample(s, in.texCoord);
+    const half a = tex.a;
+    const half3 rgb = a > 1e-4h ? tex.rgb / a : half3(0.0h);
+    return half4(srgbToLinear(rgb) * a, a);
 }

@@ -25,16 +25,18 @@ final class StabilityBlender {
     func blend(_ generated: GeneratedImages.Source, previous: any MTLTexture, next: any MTLTexture, phase: Double,
                motion: Float, command: GPUCommand) -> (any MTLTexture)? {
         let (width, height) = (previous.width, previous.height)
-        guard next.width == width, next.height == height,
-              let output = gpu.ensureTexture(&texture, width: width, height: height),
-              let encoder = command.makeComputePass() else { return nil }
+        let format = previous.pixelFormat
+        guard next.width == width, next.height == height, next.pixelFormat == format,
+              let output = gpu.ensureTexture(&texture, width: width, height: height, pixelFormat: format),
+              let encoder = command.computePass() else { return nil }
 
-        var parameters = StabilityBlendParams(phase: Float(phase), motion: motion, noiseFloor: StabilityBlend.noiseFloor)
+        var parameters = StabilityBlendParams(phase: Float(phase), motion: motion, noiseFloor: StabilityBlend.noiseFloor,
+                                              hudEdgeThreshold: StabilityBlend.hudEdgeThreshold)
         let pipeline: any MTLComputePipelineState
         let captures: Int
         switch generated {
         case .colour(let image, let lease, let lane, let written):
-            pipeline = gpu.pipelines.stabilityBlend
+            pipeline = format == .rgba16Float ? gpu.pipelines.stabilityBlendHDR : gpu.pipelines.stabilityBlend
             encoder.setTexture(image, index: 0)
             captures = 1
             command.wait(for: lane, value: written)
@@ -59,7 +61,6 @@ final class StabilityBlender {
         encoder.dispatchThreadgroups(
             MTLSize(width: (width + tileWidth - 1) / tileWidth, height: (height + tileHeight - 1) / tileHeight, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tileWidth, height: tileHeight, depth: 1))
-        encoder.endEncoding()
         return output
     }
 }

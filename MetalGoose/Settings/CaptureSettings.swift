@@ -28,6 +28,8 @@ final class CaptureSettings: ObservableObject {
     /// Double versus triple buffering. Stored as a flag because the pipeline only ever
     /// supported those two depths.
     @Published var tripleBuffering: Bool = true                 { didSet { save(tripleBuffering, .tripleBuffering) } }
+    /// Extended dynamic range capture and linear 16-bit presentation on HDR-capable displays.
+    @Published var hdr: Bool = false                            { didSet { save(hdr, .hdr) } }
 
     var bufferCount: Int { tripleBuffering ? 3 : 2 }
 
@@ -59,7 +61,7 @@ final class CaptureSettings: ObservableObject {
         case scalingMethod = "scalingType"   // the key predates the rename and is kept for stored values
         case scaleFactor, renderScale, frameGenMode, frameGenMultiplier
         case sharpening = "qualityMode"      // ditto
-        case aaMode, alignPointer, showMGHUD, vsync, vrr, tripleBuffering
+        case aaMode, alignPointer, showMGHUD, vsync, vrr, tripleBuffering, hdr
 
         var path: String { "MetalGoose." + rawValue }
     }
@@ -82,6 +84,7 @@ final class CaptureSettings: ObservableObject {
         vsync               = restore(.vsync, vsync)
         vrr                 = restore(.vrr, vrr)
         tripleBuffering     = restore(.tripleBuffering, tripleBuffering)
+        hdr                 = restore(.hdr, hdr)
     }
 
     /// The stored frame generation mode. Versions before MGFG-1 stored the mode that interpolated or the one that

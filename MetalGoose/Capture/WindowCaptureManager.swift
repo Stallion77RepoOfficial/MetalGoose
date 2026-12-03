@@ -11,11 +11,18 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
     private let captureQueue = DispatchQueue(label: "com.metalgoose.capture", qos: .userInteractive)
     private let configurationGate = AsyncSerialGate()
 
+    /// A new stream can deliver its only complete frame before startCapture() returns.
+    private struct Handoff {
+        let stream: SCStream
+        var latest: CMSampleBuffer?
+    }
+
     /// Everything written by the `async` start/stop/reconfigure methods, which run on the
     /// cooperative pool, and read from the main thread (the HUD) and the capture queue (every
     /// frame). One lock, one snapshot per use.
     private struct State {
         var stream: SCStream?
+        var windowID: CGWindowID = 0
         /// The window alone, which the stream captures unless the app has windows over it.
         var windowFilter: SCContentFilter?
         var application: SCRunningApplication?
@@ -25,14 +32,13 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         /// How the window's content was magnified to the window's pixels, where it is drawn at half of them
         /// (`ContentResolution`); nil where it is not, or not yet known to be.
         var magnification: ContentResolution.Magnification?
-        /// Whether that is still to be found out.
-        var testsContent = false
         var windowPixelSize: CGSize = .zero
         var capturePixelSize: CGSize = .zero
         var renderScale: Float = 1
         var maxFPS = 0
         var pipelineDepth = 0
         var colorSpaceName: String?
+        var hdr = false
         /// The display, in CoreGraphics coordinates, whose part under the window is captured with the app's other windows
         /// on it (`follow`); nil while the window alone is.
         var appWindowsDisplay: CGRect?
@@ -40,12 +46,12 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         var followed: (target: CaptureTarget, includesAppWindows: Bool)?
         /// Latest-wins pending `reconfigure` parameters so rapid UI toggles never apply out of order.
         var pendingReconfigure: (renderScale: Float?, maxFPS: Int?)?
-        /// While the stream changes what it captures, the frames it delivers are of neither one nor the other.
-        var isSwitching = false
+        var handoff: Handoff?
         /// The first frame after a switch is not a neighbour of the one before it.
         var cutsNext = false
         var lastError: MGError?
         var onFrame: (@Sendable (CapturedFrame) -> Void)?
+        var onFollowResult: (@Sendable (CaptureTarget, Bool, Bool) -> Void)?
         var onStop: (@Sendable (MGError?) -> Void)?
     }
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
@@ -57,13 +63,9 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
     private var hasPreviousLuma = false
     private var lastPixelBuffer: CVPixelBuffer?
     private var sceneCuts = SceneCutDetector()
-    private var contentFrames = 0
+    private var contentTracker = ContentResolution.Tracker()
 
     var lastError: MGError? { state.withLockUnchecked { $0.lastError } }
-
-    /// Size ScreenCaptureKit is actually delivering. The compositor does the downscale, so
-    /// nothing further down the pipeline pays for it.
-    var capturePixelSize: CGSize { state.withLockUnchecked { $0.capturePixelSize } }
 
     /// How the window's content was magnified to the frames being delivered, where they are its magnified picture.
     var contentMagnification: ContentResolution.Magnification? {
@@ -85,6 +87,12 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
     var onFrame: (@Sendable (CapturedFrame) -> Void)? {
         get { state.withLockUnchecked { $0.onFrame } }
         set { state.withLockUnchecked { $0.onFrame = newValue } }
+    }
+
+    /// Reports the outcome of each serialized `follow` update back to the overlay tracker.
+    var onFollowResult: (@Sendable (CaptureTarget, Bool, Bool) -> Void)? {
+        get { state.withLockUnchecked { $0.onFollowResult } }
+        set { state.withLockUnchecked { $0.onFollowResult = newValue } }
     }
 
     /// Called when the stream ends, or will not take even the configuration it is put back to after a change it would not
@@ -112,10 +120,6 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         return state.magnification
     }
 
-    /// How often a frame is tested while the content's resolution is not known, in frames delivered: a test of a
-    /// 3024x1964 frame takes up to 3 ms of the capture queue.
-    private static let contentTestInterval = 30
-
     /// Surfaces ScreenCaptureKit keeps in its pool. The pipeline holds a frame for as long as the GPU works on it, up to its
     /// buffer depth of them at once; one more waits for a permit, one in the mailbox, and the last one delivered is kept to
     /// tell a repeat; and the compositor needs one free to draw the next into. A pool of the buffer depth alone ran dry
@@ -132,7 +136,13 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         if snapshot.maxFPS > 0 {
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(snapshot.maxFPS))
         }
-        config.pixelFormat = kCVPixelFormatType_32BGRA
+        if snapshot.hdr {
+            config.captureDynamicRange = .hdrLocalDisplay
+            config.pixelFormat = kCVPixelFormatType_64RGBAHalf
+        } else {
+            config.captureDynamicRange = .SDR
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+        }
         config.showsCursor = false
         // The window's own shadow is not part of what is being scaled. Including it squeezes
         // the shadow and the window into a surface sized for the window alone, so the content
@@ -176,23 +186,23 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
 
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let snapshot = state.withLockUnchecked { state -> State in
+                state.windowID = target.windowID
                 state.windowFilter = filter
                 state.application = window.owningApplication
                 state.windowFrame = target.frame
                 state.backingScale = target.backingScale
                 state.magnification = nil
-                // Content drawn at one pixel a point is told by how a display of two magnifies it.
-                state.testsContent = target.backingScale == 2
                 state.windowPixelSize = target.pixelSize
                 state.capturePixelSize = Self.scaledSize(target.pixelSize, by: renderScale)
                 state.renderScale = renderScale
                 state.maxFPS = maxFPS
                 state.pipelineDepth = pipelineDepth
                 state.colorSpaceName = target.colorSpaceName
+                state.hdr = target.hdr
                 state.appWindowsDisplay = nil
                 state.followed = nil
                 state.pendingReconfigure = nil
-                state.isSwitching = false
+                state.handoff = nil
                 state.cutsNext = false
                 state.lastError = nil
                 return state
@@ -206,11 +216,10 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
                 hasPreviousLuma = false
                 lastPixelBuffer = nil
                 sceneCuts.reset()
-                contentFrames = 0
+                contentTracker.reset()
             }
 
-            let stream = SCStream(filter: filter, configuration: makeConfiguration(snapshot), delegate: self)
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            let stream = try makeStream(filter: filter, settings: snapshot)
             state.withLockUnchecked { $0.stream = stream }
             try await stream.startCapture()
             return state.withLockUnchecked { $0.stream === stream }
@@ -218,6 +227,12 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
             state.withLockUnchecked { $0.stream = nil; $0.lastError = .captureStartFailed(error) }
             return false
         }
+    }
+
+    private func makeStream(filter: SCContentFilter, settings: State) throws -> SCStream {
+        let stream = SCStream(filter: filter, configuration: makeConfiguration(settings), delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        return stream
     }
 
     func stopCapture() async {
@@ -231,7 +246,7 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
                 state.stream = nil
                 state.followed = nil
                 state.pendingReconfigure = nil
-                state.isSwitching = false
+                state.handoff = nil
             }
             return state.stream
         }) else { return }
@@ -286,7 +301,7 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
                 $0.lastError = nil
             }
         } catch {
-            await recover(from: error, on: stream, to: current, filter: nil)
+            await recover(from: error, on: stream, to: current)
         }
     }
 
@@ -297,7 +312,7 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
     /// popovers are). While there are any, the stream takes in the app's windows on the display, cut to the window's
     /// rectangle, so that they are shown as they would be; otherwise the window alone, which follows the window by itself
     /// and delivered more frames for the same content (118 a second against 112 for a window drawn 60 times a second).
-    /// Measured on one stream, switching took about 0.1 s either way, and the frames meanwhile are dropped.
+    /// A filter change starts a stream for the new source while the current one still delivers frames.
     ///
     /// Called from the main thread; the latest call is what is applied, whatever order the updates run in.
     func follow(_ target: CaptureTarget, includesAppWindows: Bool) {
@@ -306,10 +321,15 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
     }
 
     private func followSerially() async {
-        guard let (stream, current, wanted) = state.withLockUnchecked({ state -> (SCStream, State, (target: CaptureTarget, includesAppWindows: Bool))? in
+        guard let (stream, current, wanted, callback) = state.withLockUnchecked({ state -> (SCStream, State, (target: CaptureTarget, includesAppWindows: Bool), (@Sendable (CaptureTarget, Bool, Bool) -> Void)?)? in
             guard let stream = state.stream, let followed = state.followed else { return nil }
-            return (stream, state, followed)
+            state.followed = nil
+            return (stream, state, followed, state.onFollowResult)
         }) else { return }
+
+        func finish(_ succeeded: Bool) {
+            callback?(wanted.target, wanted.includesAppWindows, succeeded)
+        }
 
         var next = current
         next.windowFrame = wanted.target.frame
@@ -319,88 +339,136 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         if let colorSpaceName = wanted.target.colorSpaceName {
             next.colorSpaceName = colorSpaceName
         }
+        next.hdr = wanted.target.hdr
 
-        let resolutionChanged = next.backingScale != current.backingScale || next.windowPixelSize != current.windowPixelSize
-        if resolutionChanged {
-            next.magnification = nil
-            next.testsContent = next.backingScale == 2
-            captureQueue.async { [self] in contentFrames = 0 }
+        let windowChanged = wanted.target.windowID != current.windowID
+        let resolutionChanged = windowChanged || next.backingScale != current.backingScale || next.windowPixelSize != current.windowPixelSize
+
+        let center = CGPoint(x: wanted.target.frame.midX, y: wanted.target.frame.midY)
+        let needsAppWindowsFilter = wanted.includesAppWindows
+            && (windowChanged || (current.appWindowsDisplay.map { !$0.contains(center) } ?? true))
+        let content: SCShareableContent?
+        if windowChanged || needsAppWindowsFilter {
+            guard let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+                finish(false)
+                return
+            }
+            content = fetched
+        } else {
+            content = nil
         }
 
-        // A new filter where the app's windows come or go, or the window has left the display they are captured on.
+        if windowChanged {
+            guard let newWindow = content?.windows.first(where: {
+                $0.windowID == wanted.target.windowID
+                    && (wanted.target.ownerPID == nil || $0.owningApplication?.processID == wanted.target.ownerPID)
+            }) else {
+                finish(false)
+                return
+            }
+            next.windowID = wanted.target.windowID
+            next.windowFilter = SCContentFilter(desktopIndependentWindow: newWindow)
+            next.application = newWindow.owningApplication
+        }
+
+        // A new filter where the app's windows come or go, or the window has left the display they are captured on,
+        // or the process switched to a different main window.
         var filter: SCContentFilter?
         if wanted.includesAppWindows {
-            let center = CGPoint(x: wanted.target.frame.midX, y: wanted.target.frame.midY)
-            if current.appWindowsDisplay.map({ !$0.contains(center) }) ?? true {
-                guard let application = current.application,
-                      let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                      let display = Self.display(holding: wanted.target.frame, among: content.displays) else { return }
+            if needsAppWindowsFilter {
+                guard let application = next.application,
+                      let displays = content?.displays,
+                      let display = Self.display(holding: wanted.target.frame, among: displays) else {
+                    finish(false)
+                    return
+                }
                 let appWindows = SCContentFilter(display: display, including: [application], exceptingWindows: [])
                 appWindows.includeMenuBar = false
                 filter = appWindows
                 next.appWindowsDisplay = display.frame
             }
-        } else if current.appWindowsDisplay != nil {
-            filter = current.windowFilter
+        } else if windowChanged || current.appWindowsDisplay != nil {
+            filter = next.windowFilter
             next.appWindowsDisplay = nil
         }
 
         // A move alone changes nothing for the window's own capture, which follows it.
         let movesRectangle = next.appWindowsDisplay != nil && next.windowFrame != current.windowFrame
-        let colorSpaceChanged = next.colorSpaceName != current.colorSpaceName
-        guard filter != nil || movesRectangle || next.capturePixelSize != current.capturePixelSize || colorSpaceChanged else {
-            state.withLockUnchecked {
-                guard $0.stream === stream else { return }
-                $0.windowFrame = next.windowFrame
-                $0.backingScale = next.backingScale
-                $0.windowPixelSize = next.windowPixelSize
-                if resolutionChanged {
-                    $0.magnification = next.magnification
-                    $0.testsContent = next.testsContent
+        let colorSpaceChanged = next.colorSpaceName != current.colorSpaceName || next.hdr != current.hdr
+        let replacement: SCStream?
+        do {
+            if let filter {
+                let newStream = try makeStream(filter: filter, settings: next)
+                state.withLockUnchecked { $0.handoff = Handoff(stream: newStream) }
+                try await newStream.startCapture()
+                replacement = newStream
+            } else {
+                if movesRectangle || next.capturePixelSize != current.capturePixelSize || colorSpaceChanged {
+                    try await stream.updateConfiguration(makeConfiguration(next))
                 }
+                replacement = nil
             }
+        } catch {
+            if filter != nil {
+                let failed = state.withLockUnchecked { state -> SCStream? in
+                    let failed = state.handoff?.stream
+                    state.handoff = nil
+                    if state.stream === stream { state.lastError = .captureReconfigurationFailed(error) }
+                    return failed
+                }
+                if let failed { try? await failed.stopCapture() }
+            } else {
+                await recover(from: error, on: stream, to: current)
+            }
+            finish(false)
             return
         }
 
-        if filter != nil { state.withLockUnchecked { if $0.stream === stream { $0.isSwitching = true } } }
-        do {
-            if let filter { try await stream.updateContentFilter(filter) }
-            try await stream.updateConfiguration(makeConfiguration(next))
-            state.withLockUnchecked {
-                guard $0.stream === stream else { return }
-                $0.windowFrame = next.windowFrame
-                $0.backingScale = next.backingScale
-                $0.windowPixelSize = next.windowPixelSize
-                $0.capturePixelSize = next.capturePixelSize
-                $0.colorSpaceName = next.colorSpaceName
-                $0.appWindowsDisplay = next.appWindowsDisplay
-                if resolutionChanged {
-                    $0.magnification = next.magnification
-                    $0.testsContent = next.testsContent
+        // Publish the new source and drain its first frame on the output queue. An older frame
+        // cannot overtake it, even if both windows have identical sizes and immediately go still.
+        let active = replacement ?? stream
+        let applied = captureQueue.sync { [self] in
+            let (accepted, first) = state.withLockUnchecked { state -> (Bool, CMSampleBuffer?) in
+                guard state.stream === stream, replacement == nil || state.handoff?.stream === replacement else {
+                    state.handoff = nil
+                    return (false, nil)
                 }
-                if filter != nil { $0.cutsNext = true }
-                $0.lastError = nil
+                let first = state.handoff?.latest
+                state.handoff = nil
+                state.stream = active
+                state.windowID = next.windowID
+                state.windowFilter = next.windowFilter
+                state.application = next.application
+                state.windowFrame = next.windowFrame
+                state.backingScale = next.backingScale
+                state.windowPixelSize = next.windowPixelSize
+                state.capturePixelSize = next.capturePixelSize
+                state.colorSpaceName = next.colorSpaceName
+                state.hdr = next.hdr
+                state.appWindowsDisplay = next.appWindowsDisplay
+                if resolutionChanged {
+                    state.magnification = nil
+                }
+                if replacement != nil { state.cutsNext = true }
+                state.lastError = nil
+                return (true, first)
             }
-        } catch {
-            // Back to the window alone, which is what the stream was started with, where a switch of what it captures is what
-            // failed, rather than half of a switch; to the configuration it had where a change of size or rectangle did.
-            if filter != nil, let windowFilter = current.windowFilter {
-                var fallback = next
-                fallback.appWindowsDisplay = nil
-                await recover(from: error, on: stream, to: fallback, filter: windowFilter)
-            } else {
-                await recover(from: error, on: stream, to: current, filter: nil)
-            }
+            if accepted, resolutionChanged { contentTracker.reset() }
+            if let first { self.stream(active, didOutputSampleBuffer: first, of: .screen) }
+            return accepted
         }
-        if filter != nil { state.withLockUnchecked { if $0.stream === stream { $0.isSwitching = false } } }
+        if let replacement {
+            let retired = applied ? stream : replacement
+            try? await retired.stopCapture()
+        }
+        finish(applied)
     }
 
     /// After a change the stream would not take: back to `fallback`, which it has run with, so that the session goes on with
     /// what can be captured, and the error is kept. Only a stream that will not take even that ends the session
     /// (`configurationFailed`).
-    private func recover(from error: Error, on stream: SCStream, to fallback: State, filter: SCContentFilter?) async {
+    private func recover(from error: Error, on stream: SCStream, to fallback: State) async {
         do {
-            if let filter { try await stream.updateContentFilter(filter) }
             try await stream.updateConfiguration(makeConfiguration(fallback))
         } catch {
             configurationFailed(error, on: stream)
@@ -408,31 +476,25 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         }
         state.withLockUnchecked {
             guard $0.stream === stream else { return }
-            if filter != nil { $0.cutsNext = true }
-            $0.windowFrame = fallback.windowFrame
-            $0.backingScale = fallback.backingScale
-            $0.windowPixelSize = fallback.windowPixelSize
-            $0.capturePixelSize = fallback.capturePixelSize
-            $0.renderScale = fallback.renderScale
-            $0.maxFPS = fallback.maxFPS
-            $0.colorSpaceName = fallback.colorSpaceName
-            $0.appWindowsDisplay = fallback.appWindowsDisplay
             $0.lastError = .captureReconfigurationFailed(error)
         }
     }
 
     // MARK: - The content's resolution
 
-    /// Records a single-lock `ContentResolution.Count` once a verdict is reached. Capture queue only.
+    /// Records a `ContentResolution.Count` from the capture queue and updates the shared magnification
+    /// once a transition is confirmed. Keeps re-evaluating across scene cuts and periodic checks.
     private func applyContentCount(_ count: ContentResolution.Count, of stream: SCStream) -> ContentResolution.Magnification? {
         let verdict = ContentResolution.verdict(of: count)
-        guard verdict != .undecided else { return nil }
-        return state.withLockUnchecked { state -> ContentResolution.Magnification? in
-            guard state.stream === stream, state.testsContent else { return state.magnification }
-            state.testsContent = false
-            if case .half(let magnification) = verdict { state.magnification = magnification }
-            return state.magnification
+        let changed = contentTracker.record(verdict)
+        if changed {
+            let magnification = contentTracker.magnification
+            state.withLockUnchecked { state in
+                guard state.stream === stream else { return }
+                state.magnification = magnification
+            }
         }
+        return contentTracker.magnification
     }
 
     private func configurationFailed(_ error: Error, on stream: SCStream) {
@@ -466,6 +528,10 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         let failure: MGError? = benign ? nil : .captureStreamStopped(error)
 
         let callback = state.withLockUnchecked { state -> (@Sendable (MGError?) -> Void)? in
+            if state.handoff?.stream === stream {
+                state.handoff = nil
+                return nil
+            }
             guard state.stream === stream else { return nil }
             state.stream = nil
             if let failure { state.lastError = failure }
@@ -488,45 +554,36 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
 
         let frameSize = CGSize(width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface))
         let snapshot = state.withLockUnchecked { state -> ((@Sendable (CapturedFrame) -> Void)?, CGSize, Int, Bool, Bool,
-                                                            ContentResolution.Magnification?, CGSize)? in
-            guard state.stream === stream, !state.isSwitching else { return nil }
+                                                            ContentResolution.Magnification?)? in
+            if state.handoff?.stream === stream {
+                state.handoff?.latest = sampleBuffer
+                return nil
+            }
+            guard state.stream === stream else { return nil }
             defer { state.cutsNext = false }
             let magnification = Self.magnification(of: state, frameSize: frameSize)
-            // At the window's full size only: a frame the render scale reduced is not the magnified picture the test reads.
-            let testsContent = state.testsContent && state.appWindowsDisplay == nil && state.backingScale == 2
+            // At the window's full size on a 2x display only: a frame the render scale reduced is not the magnified picture the test reads.
+            let testsContent = state.appWindowsDisplay == nil && state.backingScale == 2
                 && Int(frameSize.width) == Int(state.windowPixelSize.width.rounded())
                 && Int(frameSize.height) == Int(state.windowPixelSize.height.rounded())
-            return (state.onFrame, state.windowPixelSize, state.maxFPS, state.cutsNext, testsContent, magnification, frameSize)
+            return (state.onFrame, state.windowPixelSize, state.maxFPS, state.cutsNext, testsContent, magnification)
         }
-        guard let (callback, windowPixelSize, maxFPS, cutsHere, testsContent, initialMagnification, _) = snapshot else { return }
+        guard let (callback, windowPixelSize, maxFPS, cutsHere, testsContent, initialMagnification) = snapshot else { return }
 
-        // Fast duplicate path via ScreenCaptureKit's `dirtyRects` when present and empty, avoiding IOSurfaceLock + 48 MB memcmp.
-        if !cutsHere, !testsContent, let previous = lastPixelBuffer,
-           let previousSurface = CVPixelBufferGetIOSurface(previous)?.takeUnretainedValue(),
-           CGSize(width: IOSurfaceGetWidth(previousSurface), height: IOSurfaceGetHeight(previousSurface)) == frameSize,
-           let dirtyRects = attachments[SCStreamFrameInfo.dirtyRects] as? [CFDictionary],
-           dirtyRects.allSatisfy({ dict in
-               guard let rect = CGRect(dictionaryRepresentation: dict) else { return false }
-               return rect.width <= 0 || rect.height <= 0
-           }) {
-            lastPixelBuffer = pixelBuffer
-            return
-        }
-
-        let shouldTestContent: Bool
-        if testsContent {
-            contentFrames += 1
-            shouldTestContent = contentFrames % Self.contentTestInterval == 1
-        } else {
-            shouldTestContent = false
-        }
+        let shouldTestContent = testsContent ? contentTracker.shouldTestNextFrame() : false
 
         // A frame whose pixels match the previous one's carries nothing new. A surface that
         // cannot be sampled is passed through rather than guessed at.
         var isSceneCut = cutsHere
         var resolvedMagnification = initialMagnification
+        var magnificationChanged = false
         if let sample = FrameSampler.sample(surface, luma: &currentLuma, testContent: shouldTestContent) {
-            if !cutsHere, sample.signature == lastSignature, let previous = lastPixelBuffer,
+            if let count = sample.contentCount {
+                let updated = applyContentCount(count, of: stream)
+                magnificationChanged = updated != resolvedMagnification
+                resolvedMagnification = updated
+            }
+            if !cutsHere, !magnificationChanged, sample.signature == lastSignature, let previous = lastPixelBuffer,
                let previousSurface = CVPixelBufferGetIOSurface(previous)?.takeUnretainedValue(),
                FrameSampler.isIdentical(surface, to: previousSurface) {
                 lastPixelBuffer = pixelBuffer
@@ -537,11 +594,9 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
                 ? sceneCuts.isCut(previous: previousLuma, current: currentLuma, alpha: SceneCutDetector.alpha(forFrameRate: maxFPS))
                 : false
             isSceneCut = isSceneCut || detected
+            if isSceneCut && !shouldTestContent { contentTracker.noteSceneCut() }
             swap(&currentLuma, &previousLuma)
             hasPreviousLuma = true
-            if let count = sample.contentCount, let updated = applyContentCount(count, of: stream) {
-                resolvedMagnification = updated
-            }
         } else {
             lastSignature = nil
             hasPreviousLuma = false

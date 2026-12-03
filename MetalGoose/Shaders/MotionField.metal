@@ -6,25 +6,26 @@
 /// Feeds VTMotionEstimation, which takes single-component luma rather than BGRA. Motion is analysed at a
 /// bounded size, so the output may be smaller than the input by a whole divisor: each texel is the mean of
 /// the block of pixels it covers.
-kernel void bgraToLuma(
-    texture2d<half, access::sample> input [[texture(0)]],
-    texture2d<half, access::write> output [[texture(1)]],
-    constant uint& divisor [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
+template<bool isHDR>
+inline void bgraToLumaRun(texture2d<half, access::sample> input, texture2d<half, access::write> output,
+                          uint divisor, uint2 gid) {
     uint width = output.get_width();
     uint height = output.get_height();
     if (gid.x >= width || gid.y >= height) return;
 
+    auto toLuma = [](half3 rgb) {
+        return rgb2luma(isHDR ? hdrToPerceptual(rgb) : rgb);
+    };
+
     if (divisor <= 1) {
-        output.write(half4(rgb2luma(input.read(clampCoord(int2(gid), input.get_width(), input.get_height())).rgb),
+        output.write(half4(toLuma(input.read(clampCoord(int2(gid), input.get_width(), input.get_height())).rgb),
                            0.0h, 0.0h, 1.0h), gid);
         return;
     }
     if (divisor == 2) {
         constexpr sampler linearSampler(filter::linear, address::clamp_to_edge, coord::normalized);
         float2 uv = (float2(gid) * 2.0f + 1.0f) / float2(input.get_width(), input.get_height());
-        output.write(half4(rgb2luma(input.sample(linearSampler, uv).rgb), 0.0h, 0.0h, 1.0h), gid);
+        output.write(half4(toLuma(input.sample(linearSampler, uv).rgb), 0.0h, 0.0h, 1.0h), gid);
         return;
     }
 
@@ -32,10 +33,28 @@ kernel void bgraToLuma(
     for (uint dy = 0; dy < divisor; dy++) {
         for (uint dx = 0; dx < divisor; dx++) {
             uint2 src = clampCoord(int2(gid * divisor + uint2(dx, dy)), input.get_width(), input.get_height());
-            sum += float(rgb2luma(input.read(src).rgb));
+            sum += float(toLuma(input.read(src).rgb));
         }
     }
     output.write(half4(half(sum / float(divisor * divisor)), 0.0h, 0.0h, 1.0h), gid);
+}
+
+kernel void bgraToLuma(
+    texture2d<half, access::sample> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant uint& divisor [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    bgraToLumaRun<false>(input, output, divisor, gid);
+}
+
+kernel void bgraToLumaHDR(
+    texture2d<half, access::sample> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant uint& divisor [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    bgraToLumaRun<true>(input, output, divisor, gid);
 }
 
 /// Copies a motion field into a slot the pipeline owns, resampled to the slot's size, and applies the

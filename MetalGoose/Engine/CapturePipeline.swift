@@ -27,7 +27,7 @@ final class CapturePipeline: @unchecked Sendable {
     /// The newest frame waiting for the queue. A frame that arrives while another is still waiting
     /// replaces it, so the pipeline always works on the newest capture; the replaced frame is counted
     /// as dropped instead of being shown late.
-    private let mailbox = OSAllocatedUnfairLock<CapturedFrame?>(initialState: nil)
+    private let mailbox = OSAllocatedUnfairLock(uncheckedState: CaptureMailbox<CapturedFrame>())
 
     /// Where the processing queue is, and since when. When frames pile up behind it for seconds, `receive` says where it
     /// is stuck: a pipeline that stops taking frames looks the same from the HUD whatever it is waiting for.
@@ -66,6 +66,7 @@ final class CapturePipeline: @unchecked Sendable {
     private var smaaEdges: (any MTLTexture)?
     private var smaaWeights: (any MTLTexture)?
     private var processedSize: CGSize = .zero
+    private var processedFormat: MTLPixelFormat = .bgra8Unorm
     private var generating = false
 
     /// Which engine makes the images between captures, and how many. The choice has memory: a rate near the limit of
@@ -116,11 +117,10 @@ final class CapturePipeline: @unchecked Sendable {
     /// Hands a captured frame to the pipeline, from whichever thread it arrived on.
     func receive(_ frame: CapturedFrame) {
         let presenting = shared.isPresenting.withLock { $0 }
-        let superseded = mailbox.withLock { slot -> Bool in
-            defer { slot = frame }
-            return slot != nil
+        let result = mailbox.withLockUnchecked {
+            $0.enqueue(frame, isSceneCut: frame.isSceneCut, presenting: presenting)
         }
-        if superseded {
+        if result.superseded {
             // Frames replaced while the overlay is hidden were never going to be shown.
             if presenting { shared.stats.withLock { $0.droppedFrames += 1 } }
             let stuck = progress.withLock { state -> (String, CFTimeInterval)? in
@@ -132,18 +132,17 @@ final class CapturePipeline: @unchecked Sendable {
             if let (stage, waited) = stuck {
                 NSLog("MetalGoose: the capture queue has been %@ for %.1f s and frames are being dropped", stage, waited)
             }
-        } else if presenting {
+        }
+        if result.shouldScheduleDrain {
             queue.async { [self] in drain() }
         }
     }
 
     private func drain() {
-        while shared.isPresenting.withLock({ $0 }),
-              let frame = mailbox.withLock({ slot -> CapturedFrame? in
-                  defer { slot = nil }
-                  return slot
-              }) {
-            process(frame)
+        while let item = mailbox.withLockUnchecked({
+            $0.takeNext(presenting: shared.isPresenting.withLock { $0 })
+        }) {
+            process(item.frame, isSceneCut: item.isSceneCut)
             enter("idle")
         }
     }
@@ -152,17 +151,24 @@ final class CapturePipeline: @unchecked Sendable {
     /// held and not processed.
     ///
     /// ScreenCaptureKit delivers a frame only when the window changes, so the held frame is processed on
-    /// return. Frames captured before the pause are dropped: they are not neighbours of the ones after it.
+    /// return. The last valid frame stays in the ring so the overlay can redraw immediately on focus return,
+    /// while any pause marks the next capture as a scene cut so engines never interpolate across the gap.
     func setPresenting(_ presenting: Bool) {
         shared.isPresenting.withLock { $0 = presenting }
-        queue.async { [self] in
-            if presenting {
-                drain()
-            } else {
-                shared.ring.clear()
-                motion.reset()
-                lastArrival = 0
+        if presenting {
+            if mailbox.withLockUnchecked({ $0.resumeDrainIfNeeded() }) {
+                queue.async { [self] in drain() }
             }
+            return
+        }
+        mailbox.withLockUnchecked { $0.armSceneCut() }
+        shared.renderResetRequested.withLock { $0 = true }
+        queue.async { [self] in
+            shared.ring.keepLatestOnly()
+            motion.reset()
+            shared.images.reset()
+            lastMotionTimestamp = nil
+            lastArrival = 0
         }
     }
 
@@ -185,6 +191,7 @@ final class CapturePipeline: @unchecked Sendable {
     /// Drops every texture and estimator the pipeline holds, and the frames and counters that
     /// describe what was captured with them.
     func reset() {
+        mailbox.withLockUnchecked { $0.discardPending() }
         queue.async { [self] in resetState() }
     }
 
@@ -211,6 +218,7 @@ final class CapturePipeline: @unchecked Sendable {
         historySlots = BufferLeasePool(capacity: Self.poolDepth)
         surfaceTextures.removeAll()
         processedSize = .zero
+        processedFormat = .bgra8Unorm
         motion.reset()
         shared.neural.reset()
         shared.metalFX.reset()
@@ -221,7 +229,12 @@ final class CapturePipeline: @unchecked Sendable {
         shared.lastCaptureArrival.withLock { $0 = 0 }
         shared.renderResetRequested.withLock { $0 = true }
         shared.ring.clear()
-        if resetCounters { shared.stats.withLock { $0.resetCumulativeCounters() } }
+        if resetCounters {
+            shared.stats.withLock {
+                $0.resetCumulativeCounters()
+                $0.frameCount = 0
+            }
+        }
         selector.reset()
         lastChoice = .nothing
         lastMotionTimestamp = nil
@@ -233,7 +246,7 @@ final class CapturePipeline: @unchecked Sendable {
 
     // MARK: - One frame
 
-    private func process(_ frame: CapturedFrame) {
+    private func process(_ frame: CapturedFrame, isSceneCut: Bool) {
         let failed = gpu.failureGeneration
         if failed != lastGPUFailure {
             lastGPUFailure = failed
@@ -246,6 +259,7 @@ final class CapturePipeline: @unchecked Sendable {
         recordArrival(now: now, captureTime: frame.captureTime)
 
         guard let command = gpu.capture.makeCommand("MetalGoose capture") else {
+            if isSceneCut { mailbox.withLockUnchecked { $0.armSceneCut() } }
             inFlight.signal()
             return
         }
@@ -257,7 +271,7 @@ final class CapturePipeline: @unchecked Sendable {
 
         guard let input = surfaceTexture(for: frame.surface) else {
             shared.errors.report(.surfaceTextureFailed)
-            drop(command)
+            drop(command, isSceneCut: isSceneCut)
             return
         }
 
@@ -270,6 +284,8 @@ final class CapturePipeline: @unchecked Sendable {
 
         // Content drawn at half the window's pixels is taken back to its own size before anything else, which then works on
         // a quarter of the pixels, and on the content as it was drawn rather than its magnified picture.
+        let format = input.pixelFormat
+        let isHDR = format == .rgba16Float
         let demagWidth = frame.magnification != nil ? input.width / 2 : input.width
         let demagHeight = frame.magnification != nil ? input.height / 2 : input.height
 
@@ -293,30 +309,31 @@ final class CapturePipeline: @unchecked Sendable {
         // cropped: it is shrunk to what it takes, whatever its parity.
         let windowWidth = (isReduced ? Int(native.width) : demagWidth) & ~1
         let windowHeight = (isReduced ? Int(native.height) : demagHeight) & ~1
-        let neuralEngineFitsWindow = generates && NeuralInterpolator.supports(width: windowWidth, height: windowHeight)
+        let neuralEngineFitsWindow = !isHDR && generates && NeuralInterpolator.supports(width: windowWidth, height: windowHeight)
         let restores = CaptureRestore.isRestored(upscaling: config.upscaling, generating: generates, isReduced: isReduced,
                                                  neuralEngineFitsWindow: neuralEngineFitsWindow)
         let evenWidth = demagWidth & ~1
         let evenHeight = demagHeight & ~1
-        let crops = !restores && generates && (evenWidth != demagWidth || evenHeight != demagHeight)
+        let crops = !isHDR && !restores && generates && (evenWidth != demagWidth || evenHeight != demagHeight)
             && NeuralInterpolator.supports(width: evenWidth, height: evenHeight)
         let width = restores ? windowWidth : (crops ? evenWidth : demagWidth)
         let height = restores ? windowHeight : (crops ? evenHeight : demagHeight)
 
         let size = CGSize(width: width, height: height)
-        if size != processedSize {
+        if size != processedSize || format != processedFormat {
             resetState()
             processedSize = size
+            processedFormat = format
         }
         if neuralSizesFor != size {
-            neuralSizes = NeuralInterpolator.ladder(frameWidth: width, frameHeight: height)
+            neuralSizes = isHDR ? [] : NeuralInterpolator.ladder(frameWidth: width, frameHeight: height)
             neuralSizesFor = size
         }
 
         // Which engine makes this frame's pair, from what the settings, the size and the engines' own times say, and what
         // each engine is to be given of this capture: the engine that makes the pair, and the one that made the pair
         // before it, which finishes it as the new one takes this capture in.
-        let choice = generates ? chooseGeneration(config: config, width: width, height: height, now: now) : GenerationChoice.nothing
+        let choice = generates ? chooseGeneration(config: config, width: width, height: height, isHDR: isHDR, now: now) : GenerationChoice.nothing
         let outgoing = lastChoice.engine
         let handsOver = outgoing != nil && outgoing != choice.engine
         let neuralSteps = choice.engine == .neuralEngine ? choice.multiplier : lastChoice.multiplier
@@ -328,8 +345,9 @@ final class CapturePipeline: @unchecked Sendable {
         // the ring slot; a passthrough configuration needs a copy.
         let targetUsage: MTLTextureUsage = [.shaderRead, .shaderWrite, .renderTarget]
         guard let lease = historySlots.acquire(),
-              let history = gpu.ensureTexture(&historyTextures[lease.index], width: width, height: height, usage: targetUsage) else {
-            drop(command)
+              let history = gpu.ensureTexture(&historyTextures[lease.index], width: width, height: height,
+                                              pixelFormat: format, usage: targetUsage) else {
+            drop(command, isSceneCut: isSceneCut)
             return
         }
         command.retain(lease)
@@ -342,12 +360,14 @@ final class CapturePipeline: @unchecked Sendable {
             let directToHistory = !crops && !restores && !sharpens && !antiAliases
             guard let destination = directToHistory
                 ? history
-                : gpu.ensureTexture(&contentTexture, width: demagWidth, height: demagHeight),
+                : gpu.ensureTexture(&contentTexture, width: demagWidth, height: demagHeight, pixelFormat: format),
                   let pass = command.computePass() else {
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
-            let pipeline = magnification == .nearest ? gpu.pipelines.demagnifyNearest : gpu.pipelines.demagnifyBilinear
+            let pipeline = magnification == .nearest
+                ? gpu.pipelines.demagnifyNearest
+                : (isHDR ? gpu.pipelines.demagnifyBilinearHDR : gpu.pipelines.demagnifyBilinear)
             pass.setComputePipelineState(pipeline)
             pass.setTexture(input, index: 0)
             pass.setTexture(destination, index: 1)
@@ -358,9 +378,9 @@ final class CapturePipeline: @unchecked Sendable {
         if crops {
             // With nothing after the crop, the crop is the copy into the ring.
             let destination = sharpens || antiAliases
-                ? gpu.ensureTexture(&cropTexture, width: width, height: height, usage: targetUsage) : history
+                ? gpu.ensureTexture(&cropTexture, width: width, height: height, pixelFormat: format, usage: targetUsage) : history
             guard let cropped = destination, let pass = command.computePass() else {
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
             pass.copy(from: working, size: MTLSize(width: width, height: height, depth: 1), to: cropped)
@@ -370,15 +390,15 @@ final class CapturePipeline: @unchecked Sendable {
         if restores {
             let destination: MTLTexture?
             if sharpens || antiAliases {
-                destination = gpu.ensureTexture(&restoreTexture, width: width, height: height, usage: targetUsage)
+                destination = gpu.ensureTexture(&restoreTexture, width: width, height: height, pixelFormat: format, usage: targetUsage)
             } else {
                 destination = history
             }
             guard let destination,
                   let scaler = gpu.ensureSpatialScaler(&restoreScaler, inputWidth: working.width, inputHeight: working.height,
-                                                       outputWidth: width, outputHeight: height) else {
+                                                       outputWidth: width, outputHeight: height, pixelFormat: format) else {
                 shared.errors.report(.spatialScalerFailed)
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
             gpu.encodeUpscale(scaler, from: working, to: destination, on: command)
@@ -388,14 +408,14 @@ final class CapturePipeline: @unchecked Sendable {
         if sharpens {
             let destination: MTLTexture?
             if antiAliases {
-                destination = gpu.ensureTexture(&sharpenTexture, width: width, height: height)
+                destination = gpu.ensureTexture(&sharpenTexture, width: width, height: height, pixelFormat: format)
             } else {
                 destination = history
             }
             guard let destination, encodeSharpen(working, to: destination, strength: config.sharpness,
                                                  command: command) else {
                 shared.errors.report(.sharpeningUnavailable)
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
             working = destination
@@ -403,12 +423,12 @@ final class CapturePipeline: @unchecked Sendable {
 
         if antiAliases {
             guard encodeAntiAliasing(working, to: history, config: config, command: command) else {
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
         } else if working !== history {
             guard let pass = command.computePass() else {
-                drop(command)
+                drop(command, isSceneCut: isSceneCut)
                 return
             }
             pass.copy(from: working, to: history)
@@ -419,7 +439,7 @@ final class CapturePipeline: @unchecked Sendable {
         let previousCapture = shared.ring.snapshot().last
         enter("handing the capture to the Neural Engine")
         let yuv = runsNeuralEngine ? shared.neural.encodeConversion(of: history, command: command) : nil
-        let partner = frame.isSceneCut ? nil : previousCapture?.timestamp
+        let partner = isSceneCut ? nil : previousCapture?.timestamp
 
         // How far behind real time the render clock runs for this pair, which tells the Neural Engine how long a pair may wait
         // for it and still be shown.
@@ -428,9 +448,10 @@ final class CapturePipeline: @unchecked Sendable {
             captureInterval: shared.captureInterval.withLock { $0.value },
             generationLatency: choice.latency, steps: neuralSteps)
         let validity = WorkValidity()
-        command.onCompleted { [shared] succeeded in
+        command.onCompleted { [shared, mailbox] succeeded in
             guard succeeded else {
                 validity.invalidate()
+                if isSceneCut { mailbox.withLockUnchecked { $0.armSceneCut() } }
                 shared.renderResetRequested.withLock { $0 = true }
                 shared.stats.withLock { $0.droppedFrames += 1 }
                 return
@@ -451,7 +472,7 @@ final class CapturePipeline: @unchecked Sendable {
 
         let written = command.commit()
         let captured = FrameHistory(texture: history, lease: lease, written: written, timestamp: now,
-                                    presentationTime: presentationTime(of: frame, arrival: now), isSceneCut: frame.isSceneCut,
+                                    presentationTime: presentationTime(of: frame, arrival: now), isSceneCut: isSceneCut,
                                     validity: validity, magnification: frame.magnification)
 
         shared.ring.push(captured)
@@ -510,27 +531,30 @@ final class CapturePipeline: @unchecked Sendable {
     /// Which engine makes this frame's pair and how many images it carries, published for the render thread, which
     /// plans with it. The Neural Engine is asked for the size the choice wants beside the one that is serving, which goes
     /// on until the new one has started.
-    private func chooseGeneration(config: EngineConfig, width: Int, height: Int, now: CFTimeInterval) -> GenerationChoice {
-        let usable = !neuralSizes.isEmpty && !shared.neural.hasFailed
+    private func chooseGeneration(config: EngineConfig, width: Int, height: Int, isHDR: Bool, now: CFTimeInterval) -> GenerationChoice {
+        let usable = !isHDR && !neuralSizes.isEmpty && !shared.neural.hasFailed
         let inputs = GenerationSelector.Inputs(
             requested: config.multiplier,
             captureInterval: shared.captureInterval.withLock { $0.value },
             shortestInterval: shared.captureSpread.withLock { $0.shortest },
             framePixels: width * height,
-            // A size the processor refused is as good as one with no time to spare.
-            neuralRungs: usable ? neuralSizes.map { shared.neural.isRejected($0) ? Int.max / 8 : $0.pixels } : [],
+            neuralRungs: usable ? neuralSizes.map(\.pixels) : [],
             neuralBuilt: usable ? neuralSizes.map { NeuralModelCache.isBuilt($0) } : [],
+            neuralRejected: usable ? neuralSizes.map { shared.neural.isRejected($0) } : [],
             neuralActive: usable ? shared.neural.activeSize.flatMap { neuralSizes.firstIndex(of: $0) } : nil,
             neuralMidpointTime: shared.neural.midpointTime, neuralQuartersTime: shared.neural.quartersTime,
             neuralLatency: shared.neuralLatency.value, metalFXLatency: shared.metalFXLatency.value)
 
         var choice = selector.choose(inputs, now: now)
-        if let rung = choice.neuralRung, rung < neuralSizes.count { shared.neural.prepare(neuralSizes[rung]) }
+        if let rung = choice.neuralRung, rung < neuralSizes.count, !shared.neural.isRejected(neuralSizes[rung]) {
+            shared.neural.prepare(neuralSizes[rung])
+        }
         // The other rungs' models are built behind the one asked for, so that moving to one later does not wait for it.
         // From the first choice on: before it, the time between captures, which the rung follows from, is not known.
         if usable, inputs.captureInterval > 0, modelsPreparedFor != neuralSizesFor {
             modelsPreparedFor = neuralSizesFor
-            NeuralModelCache.prepare(neuralSizes, serving: choice.neuralRung.flatMap { $0 < neuralSizes.count ? neuralSizes[$0] : nil })
+            let buildable = neuralSizes.filter { !shared.neural.isRejected($0) }
+            NeuralModelCache.prepare(buildable, serving: choice.neuralRung.flatMap { $0 < neuralSizes.count ? neuralSizes[$0] : nil })
         }
         // Where the Neural Engine works at a size other than the frames' own, the size is reported.
         if choice.engine == .neuralEngine, let size = shared.neural.activeSize, size.width != width || size.height != height {
@@ -544,17 +568,20 @@ final class CapturePipeline: @unchecked Sendable {
     /// The single way a captured frame is abandoned. Going through one function makes the accounting
     /// uniform by construction: the HUD's Dropped row must read non-zero through exactly the failures
     /// someone would be looking at it to diagnose — a scaler that will not rebuild drops every frame.
-    private func drop(_ command: GPUCommand) {
+    private func drop(_ command: GPUCommand, isSceneCut: Bool) {
+        if isSceneCut { mailbox.withLockUnchecked { $0.armSceneCut() } }
         shared.stats.withLock { $0.droppedFrames += 1 }
         command.commit()
     }
 
     private func surfaceTexture(for surface: IOSurfaceRef) -> (any MTLTexture)? {
         let id = IOSurfaceGetID(surface)
-        if let cached = surfaceTextures[id] { return cached }
+        let format: MTLPixelFormat = IOSurfaceGetPixelFormat(surface) == kCVPixelFormatType_64RGBAHalf
+            ? .rgba16Float : .bgra8Unorm
+        if let cached = surfaceTextures[id], cached.pixelFormat == format { return cached }
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface),
+            pixelFormat: format, width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface),
             mipmapped: false)
         descriptor.usage = [.shaderRead]
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
@@ -571,12 +598,13 @@ final class CapturePipeline: @unchecked Sendable {
     private func encodeSharpen(_ input: any MTLTexture, to output: any MTLTexture, strength: Float,
                                command: GPUCommand) -> Bool {
         guard let encoder = command.computePass() else { return false }
+        let pipeline = input.pixelFormat == .rgba16Float ? gpu.pipelines.sharpenHDR : gpu.pipelines.sharpen
         var params = SharpenParams(sharpness: strength)
-        encoder.setComputePipelineState(gpu.pipelines.sharpen)
+        encoder.setComputePipelineState(pipeline)
         encoder.setTexture(input, index: 0)
         encoder.setTexture(output, index: 1)
         encoder.setBytes(&params, length: MemoryLayout<SharpenParams>.size, index: 0)
-        gpu.dispatch(gpu.pipelines.sharpen, on: encoder, width: output.width, height: output.height)
+        gpu.dispatch(pipeline, on: encoder, width: output.width, height: output.height)
         return true
     }
 
@@ -584,6 +612,7 @@ final class CapturePipeline: @unchecked Sendable {
                                     command: GPUCommand) -> Bool {
         let width = output.width
         let height = output.height
+        let isHDR = input.pixelFormat == .rgba16Float
 
         switch config.antiAliasing {
         case .off:
@@ -594,12 +623,13 @@ final class CapturePipeline: @unchecked Sendable {
                 shared.errors.report(.antiAliasingUnavailable("FXAA"))
                 return false
             }
+            let pipeline = isHDR ? gpu.pipelines.fxaaHDR : gpu.pipelines.fxaa
             var threshold = config.profile.aaThreshold
-            encoder.setComputePipelineState(gpu.pipelines.fxaa)
+            encoder.setComputePipelineState(pipeline)
             encoder.setTexture(input, index: 0)
             encoder.setTexture(output, index: 1)
             encoder.setBytes(&threshold, length: MemoryLayout<Float>.size, index: 0)
-            gpu.dispatch(gpu.pipelines.fxaa, on: encoder, width: width, height: height)
+            gpu.dispatch(pipeline, on: encoder, width: width, height: height)
             return true
 
         case .smaa:
@@ -610,13 +640,14 @@ final class CapturePipeline: @unchecked Sendable {
                 shared.errors.report(.antiAliasingUnavailable("SMAA"))
                 return false
             }
+            let edgesPipeline = isHDR ? gpu.pipelines.smaaEdgesHDR : gpu.pipelines.smaaEdges
             var params = AntiAliasParams(threshold: config.profile.aaThreshold,
                                          maxSearchSteps: Int32(config.profile.smaaSearchSteps))
-            encoder.setComputePipelineState(gpu.pipelines.smaaEdges)
+            encoder.setComputePipelineState(edgesPipeline)
             encoder.setTexture(input, index: 0)
             encoder.setTexture(edges, index: 1)
             encoder.setBytes(&params, length: MemoryLayout<AntiAliasParams>.size, index: 0)
-            gpu.dispatch(gpu.pipelines.smaaEdges, on: encoder, width: width, height: height)
+            gpu.dispatch(edgesPipeline, on: encoder, width: width, height: height)
 
             encoder.setComputePipelineState(gpu.pipelines.smaaWeights)
             encoder.setTexture(edges, index: 0)

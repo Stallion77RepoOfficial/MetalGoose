@@ -361,11 +361,12 @@ final class MotionPipeline: @unchecked Sendable {
         }
 
         var divisor = UInt32(prepared.analysis.divisor)
-        encoder.setComputePipelineState(gpu.pipelines.luma)
+        let lumaPipeline = texture.pixelFormat == .rgba16Float ? gpu.pipelines.lumaHDR : gpu.pipelines.luma
+        encoder.setComputePipelineState(lumaPipeline)
         encoder.setTexture(texture, index: 0)
         encoder.setTexture(prepared.texture, index: 1)
         encoder.setBytes(&divisor, length: MemoryLayout<UInt32>.size, index: 0)
-        gpu.dispatch(gpu.pipelines.luma, on: encoder, width: prepared.texture.width, height: prepared.texture.height)
+        gpu.dispatch(lumaPipeline, on: encoder, width: prepared.texture.width, height: prepared.texture.height)
         command.retain(lease)
 
         if let pending = prepared.pending {

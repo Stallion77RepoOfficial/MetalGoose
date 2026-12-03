@@ -38,7 +38,7 @@ final class EngineShared: @unchecked Sendable {
     /// The images both engines make, which the render thread picks from.
     let images = GeneratedImages()
 
-    /// What is drawn over the picture in the drawable: the HUD and the pointer.
+    /// What is drawn over the picture in the drawable: the HUD.
     let graphics: OverlayGraphics
 
     /// How long after a capture arrives the first image of its pair is ready, for each engine. The interpolation

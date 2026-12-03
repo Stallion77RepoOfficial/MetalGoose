@@ -38,14 +38,17 @@ final class RenderDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Senda
     /// Whether images are presented at their own times (`presenter`) rather than on the link's refreshes.
     private var variableRefresh = false
     private var colorSpace: CGColorSpace?
+    private var hdr = false
     private var presenter: PresentationThread?
     private var isPaused = false
 
-    init(shared: EngineShared, pipeline: RenderPipeline, displayRate: DisplayRate, colorSpace: CGColorSpace? = nil) {
+    init(shared: EngineShared, pipeline: RenderPipeline, displayRate: DisplayRate,
+         colorSpace: CGColorSpace? = nil, hdr: Bool = false) {
         self.shared = shared
         self.pipeline = pipeline
         self.displayRate = OSAllocatedUnfairLock(initialState: displayRate)
         self.colorSpace = colorSpace
+        self.hdr = hdr
         super.init()
     }
 
@@ -110,7 +113,10 @@ final class RenderDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Senda
     @MainActor
     func configure(layer: CAMetalLayer, config: EngineConfig, colorSpace: CGColorSpace? = nil) {
         layer.device = shared.gpu.device
-        layer.pixelFormat = GPUContext.drawablePixelFormat
+        if self.layer == nil {
+            layer.pixelFormat = GPUContext.pixelFormat(hdr: hdr)
+        }
+        layer.wantsExtendedDynamicRangeContent = hdr
         if let colorSpace {
             self.colorSpace = colorSpace
             layer.colorspace = colorSpace
@@ -183,7 +189,7 @@ final class RenderDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Senda
             let active = pipeline.render(drawable: { layer.nextDrawable() }, displayRate: rate,
                                          targetTime: CACurrentMediaTime() + latency, atImageTime: true)
             // An image is taken up at most a quarter refresh after its moment while active; when idle, polling once per
-            // refresh cuts wakeups 4x while keeping pointer/HUD redraws responsive.
+            // refresh cuts wakeups 4x while keeping HUD redraws responsive.
             return active ? period / 4 : period
         }
         presenter.setPaused(isPaused)
@@ -204,7 +210,34 @@ final class RenderDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Senda
     }
 
     @MainActor
-    func updateDisplayRate(_ rate: DisplayRate, colorSpace: CGColorSpace? = nil) {
+    func updateDisplayRate(_ rate: DisplayRate, colorSpace: CGColorSpace? = nil, hdr: Bool? = nil) {
+        if let newHDR = hdr, newHDR != self.hdr, let layer {
+            // Stop the presentation loop before mutating pixelFormat: CAMetalDisplayLink
+            // raises CAMetalLayerInvalidOperation if layer format changes underneath it.
+            if variableRefresh { stopPresenter() } else { stopLink() }
+            self.hdr = newHDR
+            layer.pixelFormat = GPUContext.pixelFormat(hdr: newHDR)
+            layer.wantsExtendedDynamicRangeContent = newHDR
+            if let colorSpace {
+                self.colorSpace = colorSpace
+                layer.colorspace = colorSpace
+            }
+            displayRate.withLock { $0 = rate }
+            let currentResidency = layer.residencySet
+            if currentResidency !== drawables {
+                if let drawables { shared.gpu.render.queue.removeResidencySet(drawables) }
+                shared.gpu.render.queue.addResidencySet(currentResidency)
+                drawables = currentResidency
+            }
+            shared.renderResetRequested.withLock { $0 = true }
+            if variableRefresh { startPresenter(layer: layer) } else { startLink(layer: layer) }
+            return
+        }
+
+        if let hdr {
+            self.hdr = hdr
+            layer?.wantsExtendedDynamicRangeContent = hdr
+        }
         if let colorSpace {
             self.colorSpace = colorSpace
             layer?.colorspace = colorSpace

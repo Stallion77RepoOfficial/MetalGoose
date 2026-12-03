@@ -7,8 +7,8 @@ import Foundation
 
 /// MetalGoose's `ScalingController` with the hub in place of its window: the hub names the game to
 /// scale instead of a countdown taking the frontmost app, and errors go back to the hub instead of
-/// into an alert. The rest is MetalGoose's own (`ScalingSession`): its settings, its HUD, its two
-/// shortcuts and the order a session is set up and torn down in.
+/// into an alert. The rest is MetalGoose's own (`ScalingSession`): its settings, its HUD, its global
+/// shortcut and the order a session is set up and torn down in.
 @MainActor
 final class BackendSession {
 
@@ -23,9 +23,10 @@ final class BackendSession {
 
     private(set) var phase: Phase = .idle
     private var isTransitioning = false
+    private var endTask: Task<Void, Never>?
+    private var hotkeyStartTask: Task<Void, Never>?
 
     private var lastHotkeyTime: CFTimeInterval = 0
-    private var lastCursorHotkeyTime: CFTimeInterval = 0
 
     /// The hub that started this backend. Its window is never a target, as MetalGoose's own never is.
     private let hubPID = getppid()
@@ -48,19 +49,11 @@ final class BackendSession {
 
     var isActive: Bool { phase == .active }
 
-    /// MetalGoose's shortcuts: ⌘⇧T stops scaling, or starts it on the window the user is in, and ⌘⇧C
-    /// shows or hides the pointer. Both are global, and live as long as the backend does. A shortcut
-    /// another app already holds cannot be shared, and failing silently would leave a key that does
-    /// nothing and no way to learn why, so it is reported.
+    /// The start/stop shortcut stays available for the lifetime of the service.
     func registerHotkeys() {
-        var unavailable: [String] = []
         if !GlobalHotkeyManager.shared.register(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(cmdKey | shiftKey), handler: { [weak self] in
             Task { @MainActor in self?.hotkeyToggle() }
-        }) { unavailable.append("⌘⇧T") }
-        if !GlobalHotkeyManager.shared.register(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey), handler: { [weak self] in
-            Task { @MainActor in self?.hotkeyToggleCursor() }
-        }) { unavailable.append("⌘⇧C") }
-        if !unavailable.isEmpty { output.send(.failure(MGError.shortcutUnavailable(unavailable))) }
+        }) { output.send(.failure(MGError.shortcutUnavailable(["⌘⇧T"]))) }
     }
 
     func status() -> BackendStatus {
@@ -95,11 +88,13 @@ final class BackendSession {
         guard !isTransitioning else { return }
         if isActive {
             Task {
-                await stop()
-                output.send(BackendResponse(event: "stopped", reason: "shortcut", status: status()))
+                if await stop() {
+                    output.send(BackendResponse(event: "stopped", reason: "shortcut", status: status()))
+                }
             }
         } else if phase == .idle, let app = NSWorkspace.shared.frontmostApplication {
-            Task {
+            hotkeyStartTask = Task {
+                defer { hotkeyStartTask = nil }
                 do {
                     try await start(pid: app.processIdentifier, windowID: nil)
                     output.send(BackendResponse(event: "started", reason: "shortcut", status: status()))
@@ -110,36 +105,35 @@ final class BackendSession {
         }
     }
 
-    private func hotkeyToggleCursor() {
-        let now = CACurrentMediaTime()
-        guard now - lastCursorHotkeyTime >= 0.3 else { return }
-        lastCursorHotkeyTime = now
-        MouseConstraintManager.shared.toggleCursorSpriteVisible()
-    }
-
     /// Starts scaling the process's window: the one named, which must be the process's own, or else
-    /// its topmost ordinary window, the one MetalGoose would pick.
-    func start(pid: pid_t, windowID: CGWindowID?) async throws {
+    /// its topmost ordinary window, the one MetalGoose would pick. Validates target, permissions,
+    /// and any supplied configuration before mutating active settings, rolling back on startup failure.
+    func start(pid: pid_t, windowID: CGWindowID?, configuration: BackendConfiguration? = nil) async throws {
         guard phase == .idle, !isTransitioning else {
             throw MGError("HUB-MG-BUSY", "MetalGoose is already scaling a window.")
         }
+        permissions.refresh()
+        guard permissions.screenRecordingGranted && permissions.accessibilityGranted else { throw MGError.permissionsRequired }
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, pid != hubPID else { throw MGError.frontmostIsSelf }
+        try configuration?.validate()
+        guard let target = targetWindow(pid: pid, windowID: windowID) else { throw MGError.targetWindowNotFound }
+
         isTransitioning = true
         phase = .starting
         defer {
             isTransitioning = false
             if phase == .starting { phase = .idle }
         }
-        try await startSession(pid: pid, windowID: windowID)
-    }
 
-    private func startSession(pid: pid_t, windowID: CGWindowID?) async throws {
-        permissions.refresh()
-        guard permissions.screenRecordingGranted && permissions.accessibilityGranted else { throw MGError.permissionsRequired }
-        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, pid != hubPID else { throw MGError.frontmostIsSelf }
-        guard let target = targetWindow(pid: pid, windowID: windowID) else { throw MGError.targetWindowNotFound }
-
-        try await session.start(target: target, pid: pid, reactivateTarget: true)
-        phase = .active
+        let previous = BackendConfiguration(settings)
+        do {
+            if let configuration { try configuration.apply(to: settings, sessionRunning: false) }
+            try await session.start(target: target, pid: pid, followsTopWindow: windowID == nil, reactivateTarget: true)
+            phase = .active
+        } catch {
+            try? previous.apply(to: settings, sessionRunning: false)
+            throw error
+        }
     }
 
     private func targetWindow(pid: pid_t, windowID: CGWindowID?) -> TargetWindow? {
@@ -156,20 +150,30 @@ final class BackendSession {
 
     // MARK: - Stopping
 
-    func stop() async {
-        MouseConstraintManager.shared.stopConstraining()
-        guard isActive, !isTransitioning else { return }
+    @discardableResult
+    func stop() async -> Bool {
+        if let pending = hotkeyStartTask { await pending.value }
+        if let pending = endTask {
+            await pending.value
+            return false
+        }
+        guard isActive, !isTransitioning else { return false }
+        PointerAlignment.shared.stop()
         isTransitioning = true
         defer { isTransitioning = false }
         phase = .stopping
         await session.endSession()
         phase = .idle
+        return true
     }
 
     private func end(reason: String, error: MGError?) {
         isTransitioning = true
-        Task {
-            defer { isTransitioning = false }
+        endTask = Task {
+            defer {
+                isTransitioning = false
+                endTask = nil
+            }
             phase = .stopping
             await session.endSession()
             phase = .idle
@@ -178,6 +182,4 @@ final class BackendSession {
         }
     }
 
-    /// This must also run synchronously on process termination to restore a hidden system cursor.
-    func restorePointer() { MouseConstraintManager.shared.stopConstraining() }
 }

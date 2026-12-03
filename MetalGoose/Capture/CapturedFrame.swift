@@ -31,6 +31,8 @@ struct CaptureTarget: Sendable, Equatable {
     var ownerPID: Int32? = nil
     /// Preferred capture color space (e.g. Display P3 or sRGB matching the target display).
     var colorSpaceName: String? = nil
+    /// Whether the stream captures extended dynamic range (`kCVPixelFormatType_64RGBAHalf`).
+    var hdr: Bool = false
 
     var pixelSize: CGSize { CGSize(width: frame.width * backingScale, height: frame.height * backingScale) }
 }

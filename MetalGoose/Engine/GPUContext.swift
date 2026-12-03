@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import os
 @preconcurrency import Metal
 @preconcurrency import MetalFX
@@ -10,26 +11,35 @@ final class GPUContext: @unchecked Sendable {
 
     struct Pipelines {
         let sharpen: any MTLComputePipelineState
+        let sharpenHDR: any MTLComputePipelineState
         let fxaa: any MTLComputePipelineState
+        let fxaaHDR: any MTLComputePipelineState
         let smaaEdges: any MTLComputePipelineState
+        let smaaEdgesHDR: any MTLComputePipelineState
         let smaaWeights: any MTLComputePipelineState
         let smaaBlend: any MTLComputePipelineState
         let luma: any MTLComputePipelineState
+        let lumaHDR: any MTLComputePipelineState
         let copyMotion: any MTLComputePipelineState
         let despeckle: any MTLComputePipelineState
         let globalMotion: any MTLComputePipelineState
         let stabilityBlend: any MTLComputePipelineState
+        let stabilityBlendHDR: any MTLComputePipelineState
         let stabilityBlendFromYUV: any MTLComputePipelineState
         let stabilityBlendFromYUVResampled: any MTLComputePipelineState
         let convertTo420: any MTLComputePipelineState
         let convertTo420Resampled: any MTLComputePipelineState
         let demagnifyNearest: any MTLComputePipelineState
         let demagnifyBilinear: any MTLComputePipelineState
+        let demagnifyBilinearHDR: any MTLComputePipelineState
         let present: any MTLRenderPipelineState
+        let presentHDR: any MTLRenderPipelineState
         /// The same, sampling the nearest texel, for content magnified as blocks (`ContentResolution`).
         let presentNearest: any MTLRenderPipelineState
-        /// The HUD and the pointer, blended over the picture.
+        let presentNearestHDR: any MTLRenderPipelineState
+        /// The HUD, blended over the picture.
         let sprite: any MTLRenderPipelineState
+        let spriteHDR: any MTLRenderPipelineState
     }
 
     let device: any MTLDevice
@@ -89,16 +99,43 @@ final class GPUContext: @unchecked Sendable {
         }
         // A subprocess does not have Xcode's app-bundle default-library lookup. The build helper
         // and Goose HUB packaging place our shaders at one of these explicit locations.
+        let libraryURL = Self.shaderLibraryURL
         let library: (any MTLLibrary)?
-        if let url = Self.shaderLibraryURL {
-            library = try? device.makeLibrary(URL: url)
+        if let libraryURL {
+            library = try? device.makeLibrary(URL: libraryURL)
         } else {
             library = device.makeDefaultLibrary()
         }
         guard let library else { return .failure(.pipelineSetupFailed("MetalGoose shader library was not found or could not be loaded")) }
 
         do {
-            let compiler = try device.makeCompiler(descriptor: MTL4CompilerDescriptor())
+            let archiveURL = Self.pipelineArchiveURL(device: device, libraryURL: libraryURL)
+            var cachedArchive: (any MTL4Archive)?
+            if let archiveURL, FileManager.default.isReadableFile(atPath: archiveURL.path) {
+                cachedArchive = try? device.makeArchive(url: archiveURL)
+                if cachedArchive == nil { try? FileManager.default.removeItem(at: archiveURL) }
+            }
+
+            let runtimeCompiler = try device.makeCompiler(descriptor: MTL4CompilerDescriptor())
+            let compileCompiler: any MTL4Compiler
+            var serializer: (any MTL4PipelineDataSetSerializer)?
+            var taskOptions: MTL4CompilerTaskOptions?
+
+            if let cachedArchive {
+                compileCompiler = runtimeCompiler
+                let options = MTL4CompilerTaskOptions()
+                options.lookupArchives = [cachedArchive]
+                taskOptions = options
+            } else {
+                let serializerDescriptor = MTL4PipelineDataSetSerializerDescriptor()
+                serializerDescriptor.configuration = [.captureBinaries]
+                let dataSet = device.makePipelineDataSetSerializer(descriptor: serializerDescriptor)
+                let startupDescriptor = MTL4CompilerDescriptor()
+                startupDescriptor.pipelineDataSetSerializer = dataSet
+                compileCompiler = try device.makeCompiler(descriptor: startupDescriptor)
+                serializer = dataSet
+            }
+
             func function(_ name: String) throws -> MTL4LibraryFunctionDescriptor {
                 guard library.functionNames.contains(name) else {
                     throw MGError.pipelineSetupFailed("missing shader function \(name)")
@@ -111,48 +148,72 @@ final class GPUContext: @unchecked Sendable {
             func compute(_ name: String) throws -> any MTLComputePipelineState {
                 let descriptor = MTL4ComputePipelineDescriptor()
                 descriptor.computeFunctionDescriptor = try function(name)
-                return try compiler.makeComputePipelineState(descriptor: descriptor)
+                if let taskOptions {
+                    return try compileCompiler.makeComputePipelineState(descriptor: descriptor, compilerTaskOptions: taskOptions)
+                }
+                return try compileCompiler.makeComputePipelineState(descriptor: descriptor)
             }
-
-            let presentDescriptor = MTL4RenderPipelineDescriptor()
-            presentDescriptor.vertexFunctionDescriptor = try function("present_vertex")
-            presentDescriptor.fragmentFunctionDescriptor = try function("present_fragment")
-            presentDescriptor.colorAttachments[0].pixelFormat = Self.drawablePixelFormat
-            let presentNearestDescriptor = presentDescriptor.copy() as! MTL4RenderPipelineDescriptor
-            presentNearestDescriptor.fragmentFunctionDescriptor = try function("present_fragment_nearest")
-
-            // Premultiplied images over what is in the drawable.
-            let spriteDescriptor = MTL4RenderPipelineDescriptor()
-            spriteDescriptor.vertexFunctionDescriptor = try function("sprite_vertex")
-            spriteDescriptor.fragmentFunctionDescriptor = try function("sprite_fragment")
-            spriteDescriptor.colorAttachments[0].pixelFormat = Self.drawablePixelFormat
-            spriteDescriptor.colorAttachments[0].blendingState = .enabled
-            spriteDescriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-            spriteDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            spriteDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            spriteDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            func makePresentDescriptor(fragment: String, format: MTLPixelFormat) throws -> MTL4RenderPipelineDescriptor {
+                let descriptor = MTL4RenderPipelineDescriptor()
+                descriptor.vertexFunctionDescriptor = try function("present_vertex")
+                descriptor.fragmentFunctionDescriptor = try function(fragment)
+                descriptor.colorAttachments[0].pixelFormat = format
+                return descriptor
+            }
+            func makeSpriteDescriptor(fragment: String, format: MTLPixelFormat) throws -> MTL4RenderPipelineDescriptor {
+                let descriptor = MTL4RenderPipelineDescriptor()
+                descriptor.vertexFunctionDescriptor = try function("sprite_vertex")
+                descriptor.fragmentFunctionDescriptor = try function(fragment)
+                descriptor.colorAttachments[0].pixelFormat = format
+                descriptor.colorAttachments[0].blendingState = .enabled
+                descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+                descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+                descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                return descriptor
+            }
+            func renderPipeline(_ descriptor: MTL4RenderPipelineDescriptor) throws -> any MTLRenderPipelineState {
+                if let taskOptions {
+                    return try compileCompiler.makeRenderPipelineState(descriptor: descriptor, compilerTaskOptions: taskOptions)
+                }
+                return try compileCompiler.makeRenderPipelineState(descriptor: descriptor)
+            }
 
             let pipelines = Pipelines(
                 sharpen: try compute("contrastAdaptiveSharpening"),
+                sharpenHDR: try compute("contrastAdaptiveSharpeningHDR"),
                 fxaa: try compute("fxaa"),
+                fxaaHDR: try compute("fxaaHDR"),
                 smaaEdges: try compute("smaaEdgeDetection"),
+                smaaEdgesHDR: try compute("smaaEdgeDetectionHDR"),
                 smaaWeights: try compute("smaaBlendingWeights"),
                 smaaBlend: try compute("smaaBlend"),
                 luma: try compute("bgraToLuma"),
+                lumaHDR: try compute("bgraToLumaHDR"),
                 copyMotion: try compute("copyMotionField"),
                 despeckle: try compute("despeckleMotion"),
                 globalMotion: try compute("globalMotion"),
                 stabilityBlend: try compute("blendTowardCaptures"),
+                stabilityBlendHDR: try compute("blendTowardCapturesHDR"),
                 stabilityBlendFromYUV: try compute("blendTowardCapturesFromYUV"),
                 stabilityBlendFromYUVResampled: try compute("blendTowardCapturesFromYUVResampled"),
                 convertTo420: try compute("bgraTo420"),
                 convertTo420Resampled: try compute("bgraTo420Resampled"),
                 demagnifyNearest: try compute("demagnifyNearest"),
                 demagnifyBilinear: try compute("demagnifyBilinear"),
-                present: try compiler.makeRenderPipelineState(descriptor: presentDescriptor),
-                presentNearest: try compiler.makeRenderPipelineState(descriptor: presentNearestDescriptor),
-                sprite: try compiler.makeRenderPipelineState(descriptor: spriteDescriptor))
-            return .success(GPUContext(device: device, compiler: compiler, pipelines: pipelines, reports: reports,
+                demagnifyBilinearHDR: try compute("demagnifyBilinearHDR"),
+                present: try renderPipeline(try makePresentDescriptor(fragment: "present_fragment", format: .bgra8Unorm)),
+                presentHDR: try renderPipeline(try makePresentDescriptor(fragment: "present_fragment", format: .rgba16Float)),
+                presentNearest: try renderPipeline(try makePresentDescriptor(fragment: "present_fragment_nearest", format: .bgra8Unorm)),
+                presentNearestHDR: try renderPipeline(try makePresentDescriptor(fragment: "present_fragment_nearest", format: .rgba16Float)),
+                sprite: try renderPipeline(try makeSpriteDescriptor(fragment: "sprite_fragment", format: .bgra8Unorm)),
+                spriteHDR: try renderPipeline(try makeSpriteDescriptor(fragment: "sprite_fragment_hdr", format: .rgba16Float)))
+
+            if let serializer, let archiveURL {
+                Self.persistArchive(serializer, to: archiveURL)
+            }
+
+            return .success(GPUContext(device: device, compiler: runtimeCompiler, pipelines: pipelines, reports: reports,
                                        capture: capture, interpolation: interpolation, render: render))
         } catch let error as MGError {
             return .failure(error)
@@ -161,8 +222,58 @@ final class GPUContext: @unchecked Sendable {
         }
     }
 
-    /// What the overlay's layer and the pipeline's textures are built in.
-    static let drawablePixelFormat: MTLPixelFormat = .bgra8Unorm
+    private static func pipelineArchiveURL(device: any MTLDevice, libraryURL: URL?) -> URL? {
+        guard let directory = MetalCache.pipelineCacheDirectory else { return nil }
+        var hasher = SHA256()
+        hasher.update(data: Data("mg-mtl4-pipelines-v1\0".utf8))
+        hasher.update(data: Data("\(device.name)\0\(device.registryID)\0".utf8))
+        hasher.update(data: Data("\(ProcessInfo.processInfo.operatingSystemVersionString)\0".utf8))
+        if let libraryURL, let data = try? Data(contentsOf: libraryURL, options: .mappedIfSafe) {
+            hasher.update(data: data)
+        } else {
+            let info = Bundle.main.infoDictionary
+            let version = "\(info?["CFBundleShortVersionString"] as? String ?? "")-\(info?["CFBundleVersion"] as? String ?? "")"
+            hasher.update(data: Data(version.utf8))
+            if let execPath = Bundle.main.executablePath,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: execPath) {
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                hasher.update(data: Data("\(size)-\(mtime)".utf8))
+            }
+        }
+        let hex = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("pipelines-\(hex).mtlarc")
+    }
+
+    private static func persistArchive(_ serializer: any MTL4PipelineDataSetSerializer, to url: URL) {
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            if let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for entry in entries where entry.pathExtension == "mtlarc" && entry != url {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+            let staging = directory.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: staging) }
+            try serializer.serializeAsArchiveAndFlush(url: staging)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: url)
+            }
+        } catch {
+            // Cache persistence is best-effort; read-only environments continue normally.
+        }
+    }
+
+    /// Pixel format used for uploaded sRGB HUD textures.
+    static let hudPixelFormat: MTLPixelFormat = .bgra8Unorm
+
+    static func pixelFormat(hdr: Bool) -> MTLPixelFormat {
+        hdr ? .rgba16Float : .bgra8Unorm
+    }
 
     // MARK: - Textures
 
@@ -189,10 +300,12 @@ final class GPUContext: @unchecked Sendable {
     /// dimensions, so there is no shadow copy to drift out of sync with it.
     func ensureSpatialScaler(_ cache: inout (any MTL4FXSpatialScaler)?,
                              inputWidth: Int, inputHeight: Int,
-                             outputWidth: Int, outputHeight: Int) -> (any MTL4FXSpatialScaler)? {
+                             outputWidth: Int, outputHeight: Int,
+                             pixelFormat: MTLPixelFormat = .bgra8Unorm) -> (any MTL4FXSpatialScaler)? {
         if let scaler = cache,
            scaler.inputWidth == inputWidth, scaler.inputHeight == inputHeight,
-           scaler.outputWidth == outputWidth, scaler.outputHeight == outputHeight {
+           scaler.outputWidth == outputWidth, scaler.outputHeight == outputHeight,
+           scaler.colorTextureFormat == pixelFormat, scaler.outputTextureFormat == pixelFormat {
             return scaler
         }
         let descriptor = MTLFXSpatialScalerDescriptor()
@@ -200,10 +313,10 @@ final class GPUContext: @unchecked Sendable {
         descriptor.inputHeight = inputHeight
         descriptor.outputWidth = outputWidth
         descriptor.outputHeight = outputHeight
-        descriptor.colorTextureFormat = .bgra8Unorm
-        descriptor.outputTextureFormat = .bgra8Unorm
-        // The captures are sRGB-encoded 8-bit. Perceptual measured 0.11 to 0.54 dB closer to the original than linear.
-        descriptor.colorProcessingMode = .perceptual
+        descriptor.colorTextureFormat = pixelFormat
+        descriptor.outputTextureFormat = pixelFormat
+        // Captures in 8-bit sRGB/Display P3 use perceptual mode; 16-bit extended-linear HDR uses HDR tone-mapping.
+        descriptor.colorProcessingMode = pixelFormat == .rgba16Float ? .hdr : .perceptual
         cache = descriptor.makeSpatialScaler(device: device, compiler: compiler)
         return cache
     }

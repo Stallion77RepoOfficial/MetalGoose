@@ -96,13 +96,15 @@ final class MetalFXInterpolator: @unchecked Sendable {
     func feed(previous: FrameHistory, next: FrameHistory, field: MotionField) {
         let width = next.texture.width
         let height = next.texture.height
+        let format = next.texture.pixelFormat
         guard previous.validity.isValid, next.validity.isValid, field.validity.isValid,
               pending.withLock({ $0 < Self.maximumPending }),
               previous.texture.width == width, previous.texture.height == height,
-              let interpolator = ensureInterpolator(width: width, height: height),
+              previous.texture.pixelFormat == format,
+              let interpolator = ensureInterpolator(width: width, height: height, pixelFormat: format),
               let depth = ensureFlatDepth(width: width, height: height),
               let motion = gpu.ensureTexture(&denseMotion, width: width, height: height, pixelFormat: .rg16Float),
-              let (output, lease) = nextOutput(width: width, height: height),
+              let (output, lease) = nextOutput(width: width, height: height, pixelFormat: format),
               let command = gpu.interpolation.makeCommand("MetalGoose interpolation") else { return }
 
         // The captures and the field are written on the capture lane.
@@ -192,15 +194,16 @@ final class MetalFXInterpolator: @unchecked Sendable {
 
     // MARK: - Resources
 
-    private func ensureInterpolator(width: Int, height: Int) -> (any MTL4FXFrameInterpolator)? {
+    private func ensureInterpolator(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> (any MTL4FXFrameInterpolator)? {
         if let interpolator, interpolator.inputWidth == width, interpolator.inputHeight == height,
-           interpolator.outputWidth == width, interpolator.outputHeight == height {
+           interpolator.outputWidth == width, interpolator.outputHeight == height,
+           interpolator.colorTextureFormat == pixelFormat, interpolator.outputTextureFormat == pixelFormat {
             return interpolator
         }
 
         let descriptor = MTLFXFrameInterpolatorDescriptor()
-        descriptor.colorTextureFormat = .bgra8Unorm
-        descriptor.outputTextureFormat = .bgra8Unorm
+        descriptor.colorTextureFormat = pixelFormat
+        descriptor.outputTextureFormat = pixelFormat
         descriptor.depthTextureFormat = .r32Float
         descriptor.motionTextureFormat = .rg16Float
         descriptor.inputWidth = width
@@ -233,9 +236,9 @@ final class MetalFXInterpolator: @unchecked Sendable {
     }
 
     /// A free slot for the next image, and its lease; nil where every slot still holds an image that can be shown.
-    private func nextOutput(width: Int, height: Int) -> (any MTLTexture, BufferLease)? {
-        if outputs.first.map({ $0.width != width || $0.height != height }) ?? true {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+    private func nextOutput(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> (any MTLTexture, BufferLease)? {
+        if outputs.first.map({ $0.width != width || $0.height != height || $0.pixelFormat != pixelFormat }) ?? true {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
                                                                       width: width, height: height, mipmapped: false)
             // MetalFX writes it, and the presentation step reads it.
             descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]

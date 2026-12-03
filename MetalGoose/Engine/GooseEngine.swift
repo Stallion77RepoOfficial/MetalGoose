@@ -133,27 +133,28 @@ final class GooseEngine: @unchecked Sendable {
 
     /// Starts presenting into `layer`, which belongs to the overlay.
     @MainActor
-    func attach(to layer: CAMetalLayer, displayRate: DisplayRate, colorSpace: CGColorSpace? = nil) {
+    func attach(to layer: CAMetalLayer, displayRate: DisplayRate, colorSpace: CGColorSpace? = nil, hdr: Bool = false) {
         detach()
         shared.stats.withLock {
             $0.screenRefreshRate = displayRate.maximum
             $0.isProMotion = displayRate.isVariable
         }
         let pipeline = RenderPipeline(shared: shared)
-        let driver = RenderDriver(shared: shared, pipeline: pipeline, displayRate: displayRate, colorSpace: colorSpace)
+        let driver = RenderDriver(shared: shared, pipeline: pipeline, displayRate: displayRate,
+                                  colorSpace: colorSpace, hdr: hdr)
         presentation = Presentation(pipeline: pipeline, driver: driver, layer: layer)
         driver.start(layer: layer)
     }
 
     @MainActor
-    func updateDisplayRate(_ displayRate: DisplayRate, colorSpace: CGColorSpace? = nil) {
+    func updateDisplayRate(_ displayRate: DisplayRate, colorSpace: CGColorSpace? = nil, hdr: Bool? = nil) {
         let changed = shared.stats.withLock { stats -> Bool in
             let changed = stats.screenRefreshRate != displayRate.maximum || stats.isProMotion != displayRate.isVariable
             stats.screenRefreshRate = displayRate.maximum
             stats.isProMotion = displayRate.isVariable
             return changed
         }
-        presentation?.driver.updateDisplayRate(displayRate, colorSpace: colorSpace)
+        presentation?.driver.updateDisplayRate(displayRate, colorSpace: colorSpace, hdr: hdr)
         if changed {
             shared.captureInterval.withLock { $0.reset() }
             shared.captureSpread.withLock { $0.reset() }
@@ -190,13 +191,5 @@ final class GooseEngine: @unchecked Sendable {
     @MainActor
     func setHUD(_ image: CGImage?, origin: CGPoint) {
         shared.graphics.setHUD(image, origin: origin)
-    }
-
-    /// The pointer, drawn into the images while they are presented at their own times (VRR): its image and hot spot, in
-    /// pixels, and `position`, which the render thread asks for each image where the pointer is as a fraction of the overlay
-    /// from its top-left corner, `nil` while none is drawn.
-    @MainActor
-    func setPointer(_ image: CGImage?, hotSpot: CGPoint, position: (@Sendable () -> CGPoint?)?) {
-        shared.graphics.setPointer(image, hotSpot: hotSpot, position: position)
     }
 }

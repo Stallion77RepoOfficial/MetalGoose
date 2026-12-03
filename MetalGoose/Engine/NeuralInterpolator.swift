@@ -29,7 +29,7 @@ struct YUVFrame: @unchecked Sendable {
 ///
 /// A pair is cut into two steps, which is one image, its midpoint, or into four, which is three: its
 /// quarters. A quarter is made in two stages, the midpoint first and the quarter from it, so one alone takes
-/// twice what the midpoint takes, and the three together about two and a half times: at 1280x1016, 11 ms
+/// twice what the midpoint takes, and the three together about 2.7 times (`InterpolationSteps.quartersCostRatio`): at 1280x1016, 11 ms
 /// for the midpoint and 31 for all three back to back, and 17 and 38 at the pace of a capture, when the
 /// Neural Engine has been idle in between. They are made in one call for that reason; three calls of one image
 /// each took 54 ms. So four steps are a matter of whether three images fit the time between captures.
@@ -266,6 +266,7 @@ final class NeuralInterpolator: @unchecked Sendable {
     /// Asks for a session at this size, which is built beside the one that is serving, if there is one, and takes over when
     /// it has started. Never waits. Called from the capture pipeline's queue.
     func prepare(_ size: NeuralSizes.Size) {
+        guard !isRejected(size) else { return }
         let build = published.withLockUnchecked { state -> Bool in
             if state.wanted == size { return false }
             state.wanted = size

@@ -11,4 +11,5 @@ DerivedData/
 package.sh
 DEVLOG.md
 /scripts
+/output
 /Tests

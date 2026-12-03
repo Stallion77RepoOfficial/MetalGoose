@@ -21,6 +21,9 @@ typedef struct {
     /// A change between the captures, as a share of the full range, that is noise rather than motion: added to the
     /// contrast, so that a flat patch is not judged by a ratio of two tiny numbers.
     float noiseFloor;
+    /// Minimum shared contrast edge between a static pixel and a static 4-neighbour across both captures to keep
+    /// 1-2 px HUD strokes locked to the captures even over a fast-moving background (>= 1.5 disables).
+    float hudEdgeThreshold;
 } StabilityBlendParams;
 
 /// The motion field is summarised over a fixed square grid of tiles, one thread per

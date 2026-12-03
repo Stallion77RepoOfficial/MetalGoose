@@ -55,7 +55,7 @@ struct GenerationChoice: Sendable, Equatable {
 ///
 /// MGFG-1 interpolates, with two engines and an order of preference. The Neural Engine is the cheapest on the GPU, and
 /// its images, with the captures blended back in where nothing moved, are good: it makes the midpoint or the quarters,
-/// about three times as long for the quarters, at the finest size of its ladder that the rate leaves time for
+/// about 2.7 times as long for the quarters, at the finest size of its ladder that the rate leaves time for
 /// (`NeuralSizes`). MetalFX is the more faithful, takes any size, but makes only the midpoint and costs the GPU what the
 /// captured app wants. Both hold the newest capture back by most of a capture interval, which at 30 captures a second is
 /// some 40 to 50 ms. So, best first:
@@ -106,6 +106,8 @@ struct GenerationSelector {
         var neuralRungs: [Int]
         /// Whether the system has the model of each rung built, so that a session at it starts at once (`NeuralModelCache`).
         var neuralBuilt: [Bool] = []
+        /// Whether each rung has been rejected by VideoToolbox on trial/runtime and must not be requested again.
+        var neuralRejected: [Bool] = []
         /// The rung whose session has started and is taking frames, if any.
         var neuralActive: Int?
         /// How long a call at the active rung takes for the midpoint and for the three quarters; 0 until they have been
@@ -171,7 +173,7 @@ struct GenerationSelector {
 
     // MARK: State
 
-    private(set) var choice = GenerationChoice.nothing
+    private var choice = GenerationChoice.nothing
     private var decided = false
     private var changedAt: CFTimeInterval = 0
     private var startedAt: CFTimeInterval?
@@ -246,11 +248,11 @@ struct GenerationSelector {
 
         let candidates = Self.candidates(making: requested)
 
-        // The rung the Neural Engine is wanted at: the finest whose calls keep up; where none does, the coarsest, since the
-        // steps asked for are made all the same, and it misses the fewest pairs. Where the Neural Engine was left for MetalFX
-        // a little while ago, none.
+        // The rung the Neural Engine is wanted at: the finest whose calls keep up; where none does, the coarsest non-rejected one,
+        // since the steps asked for are made all the same and it misses the fewest pairs. Where the Neural Engine was left for
+        // MetalFX a little while ago, none.
         let desired = neuralRung(for: requested, i, now: now)
-            ?? (i.neuralRungs.isEmpty || now < neuralBlockedUntil ? nil : i.neuralRungs.count - 1)
+            ?? (i.neuralRungs.isEmpty || now < neuralBlockedUntil ? nil : i.neuralRungs.indices.last { !isRejected($0, i) })
         // And the rung its session is to run at: the one wanted, or, while that one's model is being built, one that is built.
         let target = desired.map { serving($0, steps: requested, i) }
         // Wanted at a size that has not started: another engine stands in for it, if one makes these steps.
@@ -303,11 +305,16 @@ struct GenerationSelector {
                 Candidate(engine: .metalFX, steps: InterpolationSteps.halves)]
     }
 
+    private func isRejected(_ rung: Int, _ i: Inputs) -> Bool {
+        rung < i.neuralRejected.count && i.neuralRejected[rung]
+    }
+
     /// Where no engine keeps up, the one that comes nearest makes the steps all the same, and the pairs it has no time for go
     /// by without their images: the Neural Engine where a session is serving (a better-sized one may be on its way), MetalFX
     /// for the midpoint once the Neural Engine has had its moment to start, and nothing only while there is neither.
     private func closest(_ candidates: [Candidate], pending: Bool, _ i: Inputs, now: CFTimeInterval) -> Candidate {
-        if i.neuralActive != nil, let neural = candidates.first(where: { $0.engine == .neuralEngine }) { return neural }
+        if let active = i.neuralActive, active < i.neuralRungs.count, !isRejected(active, i),
+           let neural = candidates.first(where: { $0.engine == .neuralEngine }) { return neural }
         if let metalFX = candidates.first(where: { $0.engine == .metalFX }),
            !(pending && (!decided || waitingForNeuralEngine) && startedAt.map { now - $0 < Self.grace } ?? false) {
             return metalFX
@@ -320,7 +327,7 @@ struct GenerationSelector {
     private func serving(_ desired: Int, steps: Int, _ i: Inputs) -> Int {
         guard desired < i.neuralBuilt.count, !i.neuralBuilt[desired] else { return desired }
         let (enter, _) = Self.shares(steps: steps)
-        let built = i.neuralRungs.indices.filter { $0 < i.neuralBuilt.count && i.neuralBuilt[$0] }
+        let built = i.neuralRungs.indices.filter { $0 < i.neuralBuilt.count && i.neuralBuilt[$0] && !isRejected($0, i) }
         let coarser = built.filter { $0 > desired }
         return coarser.first { neuralTime(rung: $0, steps: steps, i) <= enter * enteringInterval(i) }
             ?? coarser.first ?? built.last ?? desired
@@ -386,7 +393,8 @@ struct GenerationSelector {
         let (enter, keep) = Self.shares(steps: steps)
         let entering = enteringInterval(i)
         func fits(_ rung: Int, _ share: Double, within interval: CFTimeInterval) -> Bool {
-            neuralTime(rung: rung, steps: steps, i) <= share * interval
+            guard !isRejected(rung, i) else { return false }
+            return neuralTime(rung: rung, steps: steps, i) <= share * interval
         }
         // Whether a call at this rung is over before the closest captures of the last seconds bring the next pair.
         func clear(_ rung: Int, _ factor: Double) -> Bool {
@@ -399,14 +407,15 @@ struct GenerationSelector {
             return fitting.first { clear($0, Self.closeEnter) } ?? fitting.last
         }
 
-        guard let wanted = neuralRung, wanted < count else { return finest(from: 0) }
+        guard let wanted = neuralRung, wanted < count, !isRejected(wanted, i) else { return finest(from: 0) }
         // The looser share to keep applies only to a session that has been timed, and is judged by the interval now.
         let timed = wanted == i.neuralActive && neuralMeasured(steps: steps, i) > 0
         if !fits(wanted, timed ? keep : enter, within: timed ? i.captureInterval : entering) { return finest(from: wanted + 1) }
         // It keeps up on the whole, but the pairs that follow closely find it still busy: a coarser rung that leaves them room.
         if !clear(wanted, timed ? Self.closeKeep : Self.closeEnter), let coarser = finest(from: wanted + 1) { return coarser }
-        if wanted > 0, now - neuralRungChangedAt >= Self.dwell,
-           fits(wanted - 1, enter - Self.climbMargin, within: entering), clear(wanted - 1, Self.closeEnter) { return wanted - 1 }
+        if let finer = (0..<wanted).last(where: { !isRejected($0, i) }),
+           now - neuralRungChangedAt >= Self.dwell,
+           fits(finer, enter - Self.climbMargin, within: entering), clear(finer, Self.closeEnter) { return finer }
         return wanted
     }
 
@@ -421,7 +430,7 @@ struct GenerationSelector {
             return true
 
         case .neuralEngine?:
-            guard let active = i.neuralActive, active < i.neuralRungs.count,
+            guard let active = i.neuralActive, active < i.neuralRungs.count, !isRejected(active, i),
                   neuralRung(for: candidate.steps, i, now: now) != nil else { return false }
             let (enter, keep) = Self.shares(steps: candidate.steps)
             var share = keeping && neuralMeasured(steps: candidate.steps, i) > 0 ? keep : enter

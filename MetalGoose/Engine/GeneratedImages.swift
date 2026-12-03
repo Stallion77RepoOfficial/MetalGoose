@@ -32,7 +32,7 @@ final class GeneratedImages: @unchecked Sendable {
     /// ring holds, less the one that is the newest, of MetalFX's midpoints.
     static func capacity(of engine: GenerationEngine) -> Int {
         switch engine {
-        case .neuralEngine: return 2 * NeuralInterpolator.maximumImages
+        case .neuralEngine: return 4 * NeuralInterpolator.maximumImages
         case .metalFX:      return FrameRing.capacity - 1
         }
     }

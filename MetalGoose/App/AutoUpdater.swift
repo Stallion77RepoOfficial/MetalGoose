@@ -138,8 +138,11 @@ final class AutoUpdater: ObservableObject {
             }
 
             state = .installing
-            let installed = try await Task.detached { try Self.extractAndReplace(archive) }.value
-            Self.removeQuarantine(at: installed)
+            let installed = try await Task.detached {
+                let target = try Self.extractAndReplace(archive)
+                Self.removeQuarantine(at: target)
+                return target
+            }.value
             state = .done
             Self.relaunch(installed)
         } catch {
@@ -247,11 +250,11 @@ final class AutoUpdater: ObservableObject {
         }
         var signed: SecStaticCode?
         let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSCheckAllArchitectures)
-        guard SecStaticCodeCreateWithPath(newApp as CFURL, [], &signed) == errSecSuccess, let signed else {
+        guard SecStaticCodeCreateWithPath(newApp as CFURL, [], &signed) == errSecSuccess, let signed,
+              let requirement = Self.expectedRequirement(for: bundle.bundleIdentifier),
+              SecStaticCodeCheckValidity(signed, flags, requirement) == errSecSuccess else {
             throw UpdateError.invalidApp
         }
-        let requirement = Self.expectedRequirement(for: bundle.bundleIdentifier)
-        guard SecStaticCodeCheckValidity(signed, flags, requirement) == errSecSuccess else { throw UpdateError.invalidApp }
 
         let current = Bundle.main.bundleURL
         _ = try fileManager.replaceItemAt(current, withItemAt: newApp)
@@ -259,7 +262,6 @@ final class AutoUpdater: ObservableObject {
     }
 
     private nonisolated static func expectedRequirement(for bundleIdentifier: String?) -> SecRequirement? {
-        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
         var selfCode: SecCode?
         guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else { return nil }
         var staticSelf: SecStaticCode?
@@ -267,15 +269,12 @@ final class AutoUpdater: ObservableObject {
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(staticSelf, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
               let info = infoCF as? [String: Any],
-              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String, !teamID.isEmpty else {
-            // Ad-hoc builds carry no Team ID, so validate strict signature without pinning a leaf OU.
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              let source = UpdateRequirement.requirementString(bundleIdentifier: bundleIdentifier, teamIdentifier: teamID) else {
             return nil
         }
-        let escapedID = bundleIdentifier.replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedTeam = teamID.replacingOccurrences(of: "\"", with: "\\\"")
         var requirement: SecRequirement?
-        let source = "identifier \"\(escapedID)\" and certificate leaf[subject.OU] = \"\(escapedTeam)\"" as CFString
-        guard SecRequirementCreateWithString(source, [], &requirement) == errSecSuccess else { return nil }
+        guard SecRequirementCreateWithString(source as CFString, [], &requirement) == errSecSuccess else { return nil }
         return requirement
     }
 

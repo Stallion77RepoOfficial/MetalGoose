@@ -17,27 +17,65 @@ constant int kStabilityWindowHeight = MG_BLEND_TILE_HEIGHT + 4;
 /// reduced over each pixel's 5x5 via separable 1x5 horizontal and 5x1 vertical passes. The threadgroup must be exactly
 /// MG_BLEND_TILE_WIDTH x MG_BLEND_TILE_HEIGHT and every threadgroup of the grid must be full, because the halo is
 /// loaded cooperatively by all of its threads, and this is called by all of them before any returns.
+template<bool isHDR>
 inline half stabilityWeight(texture2d<half, access::read> previous, texture2d<half, access::read> next,
                             threadgroup uint* tilePrevious, threadgroup uint* tileNext, threadgroup half2* window,
                             uint2 lid, uint2 tgid, constant StabilityBlendParams& params,
                             thread half3& prevColor, thread half3& nextColor) {
     const int width = int(previous.get_width());
     const int height = int(previous.get_height());
-    const int2 origin = int2(tgid * uint2(MG_BLEND_TILE_WIDTH, MG_BLEND_TILE_HEIGHT)) - kStabilityHalo;
+    const int2 tileOrigin = int2(tgid * uint2(MG_BLEND_TILE_WIDTH, MG_BLEND_TILE_HEIGHT));
+    const int2 origin = tileOrigin - kStabilityHalo;
     const uint threads = MG_BLEND_TILE_WIDTH * MG_BLEND_TILE_HEIGHT;
     const uint linear = lid.y * MG_BLEND_TILE_WIDTH + lid.x;
 
     for (uint i = linear; i < uint(kStabilityTileWidth * kStabilityTileHeight); i += threads) {
         const int2 p = clamp(origin + int2(int(i) % kStabilityTileWidth, int(i) / kStabilityTileWidth),
                              int2(0), int2(width - 1, height - 1));
-        tilePrevious[i] = pack_half_to_unorm4x8(previous.read(uint2(p)));
-        tileNext[i] = pack_half_to_unorm4x8(next.read(uint2(p)));
+        const half4 rawPrev = previous.read(uint2(p));
+        const half4 rawNext = next.read(uint2(p));
+        if (isHDR) {
+            tilePrevious[i] = pack_half_to_unorm4x8(half4(hdrToPerceptual(rawPrev.rgb), 1.0h));
+            tileNext[i] = pack_half_to_unorm4x8(half4(hdrToPerceptual(rawNext.rgb), 1.0h));
+        } else {
+            tilePrevious[i] = pack_half_to_unorm4x8(rawPrev);
+            tileNext[i] = pack_half_to_unorm4x8(rawNext);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int selfIdx = (int(lid.y) + kStabilityHalo) * kStabilityTileWidth + int(lid.x) + kStabilityHalo;
-    prevColor = unpack_unorm4x8_to_half(tilePrevious[selfIdx]).rgb;
-    nextColor = unpack_unorm4x8_to_half(tileNext[selfIdx]).rgb;
+    const half3 selfA = unpack_unorm4x8_to_half(tilePrevious[selfIdx]).rgb;
+    const half3 selfB = unpack_unorm4x8_to_half(tileNext[selfIdx]).rgb;
+    if (isHDR) {
+        const uint2 gidClamped = uint2(clamp(tileOrigin + int2(lid), int2(0), int2(width - 1, height - 1)));
+        prevColor = previous.read(gidClamped).rgb;
+        nextColor = next.read(gidClamped).rgb;
+    } else {
+        prevColor = selfA;
+        nextColor = selfB;
+    }
+
+    // Thin static HUD stroke protection: if this pixel changed by <= 1/255, has at least one static
+    // cardinal neighbour, and shares a sharp persistent edge across both captures, preserve it before
+    // `tilePrevious` is reused for the horizontal 1x5 pass.
+    bool isThinStaticHUD = false;
+    const half3 selfDelta = abs(selfB - selfA);
+    if (max(selfDelta.r, max(selfDelta.g, selfDelta.b)) <= 1.0h / 255.0h && params.hudEdgeThreshold < 1.5f) {
+        bool hasStaticNeighbour = false;
+        half sharedEdge = 0.0h;
+        const int offsets[4] = { 1, -1, kStabilityTileWidth, -kStabilityTileWidth };
+        for (int k = 0; k < 4; ++k) {
+            const half3 na = unpack_unorm4x8_to_half(tilePrevious[selfIdx + offsets[k]]).rgb;
+            const half3 nb = unpack_unorm4x8_to_half(tileNext[selfIdx + offsets[k]]).rgb;
+            const half3 nd = abs(nb - na);
+            hasStaticNeighbour = hasStaticNeighbour || (max(nd.r, max(nd.g, nd.b)) <= 1.0h / 255.0h);
+            const half3 ea = abs(na - selfA);
+            const half3 eb = abs(nb - selfB);
+            sharedEdge = max(sharedEdge, min(max(ea.r, max(ea.g, ea.b)), max(eb.r, max(eb.g, eb.b))));
+        }
+        isThinStaticHUD = hasStaticNeighbour && sharedEdge >= half(params.hudEdgeThreshold);
+    }
 
     // The change between the captures at a pixel is the largest difference of any channel, and its contrast the largest
     // difference of any channel to the pixel beside or above it, in either capture.
@@ -88,8 +126,8 @@ inline half stabilityWeight(texture2d<half, access::read> previous, texture2d<ha
     const half largestChange = max(max(vm2.x, vp2.x), max(vm1.x, max(v0.x, vp1.x)));
     const half largestContrast = max(max(vm2.z, vp2.z), max(vm1.z, max(v0.z, vp1.z)));
 
-    // Where the captures are the same around the pixel they are the picture, whatever the contrast.
-    if (nearestChange <= 1.0h / 255.0h) return 1.0h;
+    // Where the captures are the same around the pixel (or a crisp thin static HUD edge) they are the picture.
+    if (nearestChange <= 1.0h / 255.0h || isThinStaticHUD) return 1.0h;
     const half remaining = saturate(1.0h - (largestChange / (largestContrast + half(params.noiseFloor))) / half(params.motion));
     return remaining * remaining;
 }
@@ -129,8 +167,8 @@ kernel void blendTowardCaptures(
     threadgroup uint tileNext[kStabilityTileWidth * kStabilityTileHeight];
     threadgroup half2 window[kStabilityWindowWidth * kStabilityWindowHeight];
     half3 prevColor, nextColor;
-    const half weight = stabilityWeight(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
-                                        prevColor, nextColor);
+    const half weight = stabilityWeight<false>(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
+                                               prevColor, nextColor);
     if (gid.x >= generated.get_width() || gid.y >= generated.get_height()) return;
 
     if (weight >= 1.0h) {
@@ -138,6 +176,36 @@ kernel void blendTowardCaptures(
         return;
     }
     output.write(half4(stabilized(generated.read(gid).rgb, prevColor, nextColor, weight, params), 1.0h), gid);
+}
+
+/// HDR variant of `blendTowardCaptures` for linear/extended `.rgba16Float` textures: performs motion and thin-HUD
+/// analysis in perceptually mapped `[0, 1)` space while preserving unclipped HDR highlights on output.
+[[max_total_threads_per_threadgroup(MG_BLEND_TILE_WIDTH * MG_BLEND_TILE_HEIGHT)]]
+kernel void blendTowardCapturesHDR(
+    texture2d<half, access::read> generated [[texture(0)]],
+    texture2d<half, access::read> previous [[texture(1)]],
+    texture2d<half, access::read> next [[texture(2)]],
+    texture2d<half, access::write> output [[texture(3)]],
+    constant StabilityBlendParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup uint tilePrevious[kStabilityTileWidth * kStabilityTileHeight];
+    threadgroup uint tileNext[kStabilityTileWidth * kStabilityTileHeight];
+    threadgroup half2 window[kStabilityWindowWidth * kStabilityWindowHeight];
+    half3 prevColor, nextColor;
+    const half weight = stabilityWeight<true>(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
+                                              prevColor, nextColor);
+    if (gid.x >= generated.get_width() || gid.y >= generated.get_height()) return;
+
+    const half3 captured = max(half3(0.0h), mix(prevColor, nextColor, half(params.phase)));
+    if (weight >= 1.0h) {
+        output.write(half4(captured, 1.0h), gid);
+        return;
+    }
+    const half3 result = max(half3(0.0h), mix(generated.read(gid).rgb, captured, weight));
+    output.write(half4(result, 1.0h), gid);
 }
 
 /// Catmull-Rom resampling in five bilinear fetches: the two taps of each of the four rows and columns around
@@ -190,8 +258,8 @@ kernel void blendTowardCapturesFromYUV(
     threadgroup uint tileNext[kStabilityTileWidth * kStabilityTileHeight];
     threadgroup half2 window[kStabilityWindowWidth * kStabilityWindowHeight];
     half3 prevColor, nextColor;
-    const half weight = stabilityWeight(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
-                                        prevColor, nextColor);
+    const half weight = stabilityWeight<false>(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
+                                               prevColor, nextColor);
     if (gid.x >= luma.get_width() || gid.y >= luma.get_height()) return;
 
     if (weight >= 1.0h) {
@@ -226,8 +294,8 @@ kernel void blendTowardCapturesFromYUVResampled(
     threadgroup uint tileNext[kStabilityTileWidth * kStabilityTileHeight];
     threadgroup half2 window[kStabilityWindowWidth * kStabilityWindowHeight];
     half3 prevColor, nextColor;
-    const half weight = stabilityWeight(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
-                                        prevColor, nextColor);
+    const half weight = stabilityWeight<false>(previous, next, tilePrevious, tileNext, window, lid, tgid, params,
+                                               prevColor, nextColor);
     if (gid.x >= previous.get_width() || gid.y >= previous.get_height()) return;
 
     if (weight >= 1.0h) {

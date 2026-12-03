@@ -46,7 +46,7 @@ final class BackendApplication: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            // Closing the parent's control pipe must release the overlay and mouse constraint.
+            // Closing the parent's control pipe must release the overlay and pointer event tap.
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.enqueueQuit() } }
         }
     }
@@ -91,7 +91,7 @@ final class BackendApplication: NSObject, NSApplicationDelegate {
         return .terminateCancel
     }
 
-    func applicationWillTerminate(_ notification: Notification) { session.restorePointer() }
+    func applicationWillTerminate(_ notification: Notification) { PointerAlignment.shared.stop() }
 
     func enqueue(_ command: BackendCommand) {
         guard !quitting else { return }
@@ -116,8 +116,7 @@ final class BackendApplication: NSObject, NSApplicationDelegate {
             case "status": break
             case "start":
                 guard let pid = request.pid, pid > 0 else { throw MGError("HUB-MG-TARGET", "start requires the game's pid.") }
-                if let configuration = request.configuration { try session.configure(configuration) }
-                try await session.start(pid: pid, windowID: request.windowID)
+                try await session.start(pid: pid, windowID: request.windowID, configuration: request.configuration)
             case "configure":
                 guard let configuration = request.configuration else {
                     throw MGError("HUB-MG-CONFIG", "configure requires a configuration object.")

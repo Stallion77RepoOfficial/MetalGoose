@@ -73,11 +73,18 @@ enum ScreenGeometry {
         NSScreen.screens.compactMap { displayID(of: $0).map(CGDisplayBounds) }
     }
 
-    static func captureColorSpaceName(of screen: NSScreen) -> String {
-        (screen.canRepresent(.p3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB) as String
+    static func supportsHDR(of screen: NSScreen) -> Bool {
+        screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0
     }
 
-    static func metalColorSpace(of screen: NSScreen) -> CGColorSpace? {
-        CGColorSpace(name: captureColorSpaceName(of: screen) as CFString)
+    static func captureColorSpaceName(of screen: NSScreen, hdr: Bool = false) -> String {
+        if hdr {
+            return (screen.canRepresent(.p3) ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.extendedLinearSRGB) as String
+        }
+        return (screen.canRepresent(.p3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB) as String
+    }
+
+    static func metalColorSpace(of screen: NSScreen, hdr: Bool = false) -> CGColorSpace? {
+        CGColorSpace(name: captureColorSpaceName(of: screen, hdr: hdr) as CFString)
     }
 }

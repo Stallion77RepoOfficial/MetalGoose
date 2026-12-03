@@ -15,9 +15,14 @@ final class ScalingSession {
     private let overlay = OverlayWindowManager()
     private let hud = HUDController()
 
-    private(set) var activeScreen: NSScreen?
+    private var activeScreen: NSScreen?
     private(set) var targetPID: pid_t = 0
     private(set) var targetWindowID: CGWindowID = 0
+    private var prefersHDR = false
+    private var isStarting = false
+    private var didStopDuringStart = false
+    private var stopErrorDuringStart: MGError?
+    private var activityToken: NSObjectProtocol?
 
     private var statsTimer: Timer?
     private var settingsObserver: AnyCancellable?
@@ -46,15 +51,32 @@ final class ScalingSession {
         overlay.onTargetChanged = { [weak self] target, covered in
             self?.capture.follow(target, includesAppWindows: covered)
         }
-        capture.onStop = { [weak self] error in
-            Task { @MainActor in self?.onUnexpectedEnd?("capture", error) }
+        overlay.onTargetWindowChanged = { [weak self] windowID in
+            self?.targetWindowID = windowID
         }
-        overlay.onDisplayChanged = { [weak self] screen, rate in
+        capture.onFollowResult = { [weak self] target, covered, succeeded in
+            Task { @MainActor in
+                self?.overlay.didFinishFollow(target: target, covered: covered, succeeded: succeeded)
+            }
+        }
+        capture.onStop = { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isStarting {
+                    self.didStopDuringStart = true
+                    self.stopErrorDuringStart = error
+                    return
+                }
+                self.onUnexpectedEnd?("capture", error)
+            }
+        }
+        overlay.onDisplayChanged = { [weak self] screen, rate, effectiveHDR in
             guard let self, let engine = self.engine else { return }
             self.activeScreen = screen
-            engine.updateDisplayRate(rate, colorSpace: ScreenGeometry.metalColorSpace(of: screen))
+            engine.updateDisplayRate(rate,
+                                     colorSpace: ScreenGeometry.metalColorSpace(of: screen, hdr: effectiveHDR),
+                                     hdr: effectiveHDR)
             Task { await self.capture.reconfigure(maxFPS: rate.maximum) }
-            self.drawPointer(on: screen, engine: engine)
             if self.settings.showMGHUD { self.showHUD(on: screen, engine: engine) }
         }
     }
@@ -73,7 +95,6 @@ final class ScalingSession {
         switch GooseEngine.make() {
         case .success(let created):
             engine = created
-            created.apply(settings.engineConfig)
             return created
         case .failure(let error):
             throw error
@@ -84,7 +105,7 @@ final class ScalingSession {
     ///
     /// - Parameter reactivateTarget: when true, schedules a non-blocking 300 ms activation check
     ///   (cancelled on `endSession`) in case hiding the host window shifted focus away from the game.
-    func start(target: TargetWindow, pid: pid_t, reactivateTarget: Bool,
+    func start(target: TargetWindow, pid: pid_t, followsTopWindow: Bool = true, reactivateTarget: Bool,
                beforeOverlay: (() -> Void)? = nil) async throws {
         let engine = try makeEngineIfNeeded()
         guard let screen = ScreenGeometry.screen(containing: target.frame) else { throw MGError.noDisplay }
@@ -92,22 +113,33 @@ final class ScalingSession {
         guard let displayRate = ScreenGeometry.displayRate(of: screen) else { throw MGError.refreshRateUnavailable }
 
         let upscaling = settings.isUpscaling
+        prefersHDR = settings.hdr
+        let hdrActive = prefersHDR && ScreenGeometry.supportsHDR(of: screen)
         let captureTarget = CaptureTarget(windowID: target.id, frame: target.frame,
                                           backingScale: screen.backingScaleFactor,
                                           ownerPID: pid,
-                                          colorSpaceName: ScreenGeometry.captureColorSpaceName(of: screen))
+                                          colorSpaceName: ScreenGeometry.captureColorSpaceName(of: screen, hdr: hdrActive),
+                                          hdr: hdrActive)
 
+        beginSystemActivity()
         engine.apply(settings.engineConfig)
         engine.beginSession()
         // Wired before the stream starts: frames arrive the moment it does.
         capture.onFrame = { [engine] frame in engine.receive(frame) }
+        isStarting = true
+        didStopDuringStart = false
+        stopErrorDuringStart = nil
+        defer { isStarting = false }
 
-        guard await capture.startCapture(target: captureTarget, maxFPS: displayRate.maximum,
-                                         renderScale: upscaling ? settings.renderScale.multiplier : 1.0,
-                                         pipelineDepth: settings.bufferCount) else {
-            let error = capture.lastError ?? MGError("MG-CAP-002", String(localized: "Unknown capture error."))
+        let started = await capture.startCapture(target: captureTarget, maxFPS: displayRate.maximum,
+                                                 renderScale: upscaling ? settings.renderScale.multiplier : 1.0,
+                                                 pipelineDepth: settings.bufferCount)
+        guard started, !didStopDuringStart else {
+            let error = stopErrorDuringStart ?? capture.lastError ?? MGError("MG-CAP-002", String(localized: "Unknown capture error."))
             await capture.stopCapture()
             capture.onFrame = nil
+            prefersHDR = false
+            endSystemActivity()
             engine.endSession()
             throw error
         }
@@ -117,12 +149,13 @@ final class ScalingSession {
         let configuration = OverlayWindowManager.Configuration(
             screen: screen, windowFrame: target.frame, alignsPointer: settings.alignPointer,
             outputScale: upscaling ? CGFloat(settings.scaleFactor.value) : 1.0,
-            fillsScreen: upscaling && settings.scaleFactor.fillsScreen, drawsPointer: !settings.vrr)
+            fillsScreen: upscaling && settings.scaleFactor.fillsScreen,
+            prefersHDR: prefersHDR)
         engine.attach(to: overlay.createOverlay(configuration), displayRate: displayRate,
-                      colorSpace: ScreenGeometry.metalColorSpace(of: screen))
-        drawPointer(on: screen, engine: engine)
+                      colorSpace: ScreenGeometry.metalColorSpace(of: screen, hdr: hdrActive),
+                      hdr: hdrActive)
 
-        overlay.setTarget(windowID: target.id, pid: pid)
+        overlay.setTarget(windowID: target.id, pid: pid, followsTopWindow: followsTopWindow)
         activeScreen = screen
         targetPID = pid
         targetWindowID = target.id
@@ -158,7 +191,24 @@ final class ScalingSession {
 
         targetPID = 0
         targetWindowID = 0
+        prefersHDR = false
+        endSystemActivity()
         hud.hide()
+    }
+
+    private func beginSystemActivity() {
+        endSystemActivity()
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "MetalGoose real-time scaling and presentation"
+        )
+    }
+
+    private func endSystemActivity() {
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
     }
 
     // MARK: - While running
@@ -170,7 +220,6 @@ final class ScalingSession {
         overlay.setOutputScale(upscaling ? CGFloat(settings.scaleFactor.value) : 1.0,
                                fillsScreen: upscaling && settings.scaleFactor.fillsScreen)
         overlay.setAlignsPointer(settings.alignPointer)
-        overlay.setDrawsPointer(!settings.vrr)
         guard isActive else { return }
 
         Task { await capture.reconfigure(renderScale: upscaling ? settings.renderScale.multiplier : 1.0) }
@@ -183,25 +232,16 @@ final class ScalingSession {
         if let engine { followContentResolution(engine: engine) }
     }
 
-    /// The pointer the engine draws into the picture with VRR on, at the pixels a point the overlay is drawn at.
-    private func drawPointer(on screen: NSScreen, engine: GooseEngine) {
-        let pointer = OverlayView.pointerImage(scale: overlay.drawableScale ?? screen.backingScaleFactor)
-        engine.setPointer(pointer?.image, hotSpot: pointer?.hotSpot ?? .zero, position: { MouseConstraintManager.shared.pointer })
-    }
-
     private func showHUD(on screen: NSScreen, engine: GooseEngine) {
-        hud.show(scale: overlay.drawableScale ?? screen.backingScaleFactor, engine: engine)
-        pushHUD(engine: engine)
+        hud.show(scale: overlay.drawableScale ?? screen.backingScaleFactor,
+                 engine: engine, stats: engine.stats, info: hudInfo(engine))
     }
 
-    /// The overlay at the content's resolution once the capture has found the content drawn at one pixel a point and
-    /// nothing scales it up (`OverlayView.contentMagnification`), and the HUD and the pointer the engine draws into the
-    /// picture at it too.
+    /// Redraws the HUD at the new drawable density when content resolution changes.
     private func followContentResolution(engine: GooseEngine) {
         let before = overlay.drawableScale
         overlay.setContentMagnification(settings.isUpscaling ? nil : capture.contentMagnification)
         guard overlay.drawableScale != before, let screen = activeScreen else { return }
-        drawPointer(on: screen, engine: engine)
         if settings.showMGHUD { showHUD(on: screen, engine: engine) }
     }
 

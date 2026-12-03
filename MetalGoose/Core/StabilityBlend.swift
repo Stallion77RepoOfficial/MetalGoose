@@ -32,6 +32,10 @@ enum StabilityBlend {
     /// A change of this share of the full range is noise: 4 levels of 255.
     static let noiseFloor: Float = 4.0 / 255.0
 
+    /// Minimum shared contrast edge between a static pixel and a static 4-neighbour across both captures
+    /// to preserve 1-2 px static HUD strokes/crosshairs over fast-moving backgrounds.
+    static let hudEdgeThreshold: Float = 0.12
+
     /// How far the content may have moved for an engine's image to stand alone.
     static func motion(for engine: GenerationEngine) -> Float {
         switch engine {

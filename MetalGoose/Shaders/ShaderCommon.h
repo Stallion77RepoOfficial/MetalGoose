@@ -17,6 +17,29 @@ inline half3 clampColor(half3 color) {
     return clamp(color, half3(0.0h), half3(1.0h));
 }
 
+/// Maps non-negative linear HDR [0, inf) monotonically into [0, 1) with extra perceptual resolution near shadows.
+inline half3 hdrToPerceptual(half3 c) {
+    const half3 p = max(c, half3(0.0h));
+    return sqrt(p / (1.0h + p));
+}
+
+/// Reversible Reinhard compression [0, inf) -> [0, 1) for tone-preserving neighborhood sharpening in HDR.
+inline half3 hdrCompress(half3 c) {
+    const half3 p = max(c, half3(0.0h));
+    return p / (1.0h + p);
+}
+
+inline half3 hdrExpand(half3 t) {
+    const half3 c = clamp(t, half3(0.0h), half3(0.9995h));
+    return c / (1.0h - c);
+}
+
+/// Converts sRGB-encoded HUD overlay sprites to linear light for `.rgba16Float` HDR drawables.
+inline half3 srgbToLinear(half3 c) {
+    const half3 p = max(c, half3(0.0h));
+    return select(pow((p + 0.055h) / 1.055h, 2.4h), p / 12.92h, p <= 0.04045h);
+}
+
 /// Video-range BT.709 luma and chroma (CbCr, as the two channels of the interleaved plane) -> RGB: the inverse of what
 /// `bgraTo420` writes, and what the Neural Engine's images are in.
 inline half3 yuvToRgb(half luma, half2 chroma) {

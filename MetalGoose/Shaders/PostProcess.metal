@@ -16,20 +16,21 @@
 // a little and cost the edges more.
 constant float kFxaaSteps[12] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f };
 
-inline float lumaAt(texture2d<half, access::sample> t, sampler s, float2 uv) {
-    return float(rgb2luma(t.sample(s, uv, level(0)).rgb));
+inline float fxaaLuma(half3 rgb, bool isHDR) {
+    return float(rgb2luma(isHDR ? hdrToPerceptual(rgb) : rgb));
 }
 
-inline float lumaRead(texture2d<half, access::sample> t, int2 p, uint width, uint height) {
-    return float(rgb2luma(t.read(clampCoord(p, width, height)).rgb));
+inline float lumaAt(texture2d<half, access::sample> t, sampler s, float2 uv, bool isHDR) {
+    return fxaaLuma(t.sample(s, uv, level(0)).rgb, isHDR);
 }
 
-kernel void fxaa(
-    texture2d<half, access::sample> input [[texture(0)]],
-    texture2d<half, access::write> output [[texture(1)]],
-    constant float& threshold [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
+inline float lumaRead(texture2d<half, access::sample> t, int2 p, uint width, uint height, bool isHDR) {
+    return fxaaLuma(t.read(clampCoord(p, width, height)).rgb, isHDR);
+}
+
+template<bool isHDR>
+inline void fxaaRun(texture2d<half, access::sample> input, texture2d<half, access::write> output,
+                    float threshold, uint2 gid) {
     const uint width = input.get_width(), height = input.get_height();
     if (gid.x >= width || gid.y >= height) return;
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -42,11 +43,11 @@ kernel void fxaa(
     const float subpixQuality = 0.75f;
 
     const half4 centre = input.read(gid);
-    const float lumaM = float(rgb2luma(centre.rgb));
-    float lumaS = lumaRead(input, igid + int2(0, 1), width, height);
-    float lumaE = lumaRead(input, igid + int2(1, 0), width, height);
-    float lumaN = lumaRead(input, igid + int2(0, -1), width, height);
-    float lumaW = lumaRead(input, igid + int2(-1, 0), width, height);
+    const float lumaM = fxaaLuma(centre.rgb, isHDR);
+    float lumaS = lumaRead(input, igid + int2(0, 1), width, height, isHDR);
+    float lumaE = lumaRead(input, igid + int2(1, 0), width, height, isHDR);
+    float lumaN = lumaRead(input, igid + int2(0, -1), width, height, isHDR);
+    float lumaW = lumaRead(input, igid + int2(-1, 0), width, height, isHDR);
 
     const float rangeMax = max(max(max(lumaS, lumaM), max(lumaE, lumaN)), lumaW);
     const float rangeMin = min(min(min(lumaS, lumaM), min(lumaE, lumaN)), lumaW);
@@ -56,10 +57,10 @@ kernel void fxaa(
         return;
     }
 
-    const float lumaNW = lumaRead(input, igid + int2(-1, -1), width, height);
-    const float lumaSE = lumaRead(input, igid + int2(1, 1), width, height);
-    const float lumaNE = lumaRead(input, igid + int2(1, -1), width, height);
-    const float lumaSW = lumaRead(input, igid + int2(-1, 1), width, height);
+    const float lumaNW = lumaRead(input, igid + int2(-1, -1), width, height, isHDR);
+    const float lumaSE = lumaRead(input, igid + int2(1, 1), width, height, isHDR);
+    const float lumaNE = lumaRead(input, igid + int2(1, -1), width, height, isHDR);
+    const float lumaSW = lumaRead(input, igid + int2(-1, 1), width, height, isHDR);
 
     const float lumaNS = lumaN + lumaS, lumaWE = lumaW + lumaE;
     const float edgeHorz1 = -2.0f * lumaM + lumaNS, edgeVert1 = -2.0f * lumaM + lumaWE;
@@ -98,13 +99,13 @@ kernel void fxaa(
     const float subpixF = subpixD * subpixE;
     const bool lumaMLTZero = lumaMM < 0.0f;
 
-    float lumaEndN = lumaAt(input, s, posN) - lumaNN * 0.5f;
-    float lumaEndP = lumaAt(input, s, posP) - lumaNN * 0.5f;
+    float lumaEndN = lumaAt(input, s, posN, isHDR) - lumaNN * 0.5f;
+    float lumaEndP = lumaAt(input, s, posP, isHDR) - lumaNN * 0.5f;
     bool doneN = abs(lumaEndN) >= gradientScaled;
     bool doneP = abs(lumaEndP) >= gradientScaled;
     for (int i = 1; i < 12 && !(doneN && doneP); ++i) {
-        if (!doneN) { posN -= offNP * kFxaaSteps[i]; lumaEndN = lumaAt(input, s, posN) - lumaNN * 0.5f; doneN = abs(lumaEndN) >= gradientScaled; }
-        if (!doneP) { posP += offNP * kFxaaSteps[i]; lumaEndP = lumaAt(input, s, posP) - lumaNN * 0.5f; doneP = abs(lumaEndP) >= gradientScaled; }
+        if (!doneN) { posN -= offNP * kFxaaSteps[i]; lumaEndN = lumaAt(input, s, posN, isHDR) - lumaNN * 0.5f; doneN = abs(lumaEndN) >= gradientScaled; }
+        if (!doneP) { posP += offNP * kFxaaSteps[i]; lumaEndP = lumaAt(input, s, posP, isHDR) - lumaNN * 0.5f; doneP = abs(lumaEndP) >= gradientScaled; }
     }
 
     const float dstN = horzSpan ? pos.x - posN.x : pos.y - posN.y;
@@ -120,7 +121,26 @@ kernel void fxaa(
     const float subpixH = subpixG * subpixQuality;
     const float pixelOffsetSubpix = max(goodSpan ? pixelOffset : 0.0f, subpixH);
     if (horzSpan) pos.y += pixelOffsetSubpix * lengthSign; else pos.x += pixelOffsetSubpix * lengthSign;
-    output.write(half4(input.sample(s, pos, level(0)).rgb, centre.a), gid);
+    const half3 rgb = input.sample(s, pos, level(0)).rgb;
+    output.write(half4(isHDR ? max(rgb, half3(0.0h)) : rgb, centre.a), gid);
+}
+
+kernel void fxaa(
+    texture2d<half, access::sample> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant float& threshold [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    fxaaRun<false>(input, output, threshold, gid);
+}
+
+kernel void fxaaHDR(
+    texture2d<half, access::sample> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant float& threshold [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    fxaaRun<true>(input, output, threshold, gid);
 }
 
 // MARK: - SMAA
@@ -131,12 +151,9 @@ kernel void fxaa(
 /// same scenes as FXAA, against luma and half the largest difference: 26.72 dB over all against 26.65, the scenes with edges
 /// 28.70 against 28.52, and the photo alone unchanged (44.8 against 44.9). Blending across both axes of a staircase as well
 /// gained another 0.1 dB and took 1.5 dB more from the photo, and was left out.
-kernel void smaaEdgeDetection(
-    texture2d<half, access::read> input [[texture(0)]],
-    texture2d<half, access::write> edges [[texture(1)]],
-    constant AntiAliasParams& params [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
+template<bool isHDR>
+inline void smaaEdgeDetectionRun(texture2d<half, access::read> input, texture2d<half, access::write> edges,
+                                 AntiAliasParams params, uint2 gid) {
     uint width = input.get_width();
     uint height = input.get_height();
     if (gid.x >= width || gid.y >= height) return;
@@ -144,9 +161,13 @@ kernel void smaaEdgeDetection(
     half threshold = half(params.threshold);
 
     int2 p = int2(gid);
-    half3 cC = input.read(gid).rgb;
-    half3 cLeft = input.read(clampCoord(p + int2(-1, 0), width, height)).rgb;
-    half3 cTop  = input.read(clampCoord(p + int2(0, -1), width, height)).rgb;
+    auto readColor = [&](int2 coord) {
+        half3 c = input.read(clampCoord(coord, width, height)).rgb;
+        return isHDR ? hdrToPerceptual(c) : c;
+    };
+    half3 cC = isHDR ? hdrToPerceptual(input.read(gid).rgb) : input.read(gid).rgb;
+    half3 cLeft = readColor(p + int2(-1, 0));
+    half3 cTop  = readColor(p + int2(0, -1));
     auto diff = [](half3 a, half3 b) { half3 d = abs(a - b); return max(d.r, max(d.g, d.b)); };
 
     half2 delta;
@@ -159,10 +180,10 @@ kernel void smaaEdgeDetection(
         return;
     }
 
-    half3 cRight  = input.read(clampCoord(p + int2( 1, 0), width, height)).rgb;
-    half3 cBottom = input.read(clampCoord(p + int2(0,  1), width, height)).rgb;
-    half3 cLeftLeft = input.read(clampCoord(p + int2(-2, 0), width, height)).rgb;
-    half3 cTopTop   = input.read(clampCoord(p + int2(0, -2), width, height)).rgb;
+    half3 cRight    = readColor(p + int2( 1, 0));
+    half3 cBottom   = readColor(p + int2(0,  1));
+    half3 cLeftLeft = readColor(p + int2(-2, 0));
+    half3 cTopTop   = readColor(p + int2(0, -2));
 
     half2 maxDelta;
     maxDelta.x = max(max(delta.x, diff(cC, cRight)), diff(cLeft, cLeftLeft));
@@ -172,6 +193,24 @@ kernel void smaaEdgeDetection(
     edge *= step(finalDelta * 0.66h, delta);
 
     edges.write(half4(edge.x, edge.y, 0.0h, 1.0h), gid);
+}
+
+kernel void smaaEdgeDetection(
+    texture2d<half, access::read> input [[texture(0)]],
+    texture2d<half, access::write> edges [[texture(1)]],
+    constant AntiAliasParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    smaaEdgeDetectionRun<false>(input, edges, params, gid);
+}
+
+kernel void smaaEdgeDetectionHDR(
+    texture2d<half, access::read> input [[texture(0)]],
+    texture2d<half, access::write> edges [[texture(1)]],
+    constant AntiAliasParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    smaaEdgeDetectionRun<true>(input, edges, params, gid);
 }
 
 
@@ -391,28 +430,43 @@ kernel void smaaBlend(
 
 // MARK: - Contrast-adaptive sharpening (FidelityFX CAS)
 
-kernel void contrastAdaptiveSharpening(
-    texture2d<half, access::read> input [[texture(0)]],
-    texture2d<half, access::write> output [[texture(1)]],
-    constant SharpenParams& params [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
+template<bool isHDR>
+inline void contrastAdaptiveSharpeningRun(texture2d<half, access::read> input, texture2d<half, access::write> output,
+                                          SharpenParams params, uint2 gid) {
     uint width = input.get_width();
     uint height = input.get_height();
     if (gid.x >= width || gid.y >= height) return;
 
     int2 p = int2(gid);
 
-    half3 a = input.read(clampCoord(p + int2(-1, -1), width, height)).rgb;
-    half3 b = input.read(clampCoord(p + int2( 0, -1), width, height)).rgb;
-    half3 c = input.read(clampCoord(p + int2( 1, -1), width, height)).rgb;
-    half3 d = input.read(clampCoord(p + int2(-1,  0), width, height)).rgb;
+    half3 ra = input.read(clampCoord(p + int2(-1, -1), width, height)).rgb;
+    half3 rb = input.read(clampCoord(p + int2( 0, -1), width, height)).rgb;
+    half3 rc = input.read(clampCoord(p + int2( 1, -1), width, height)).rgb;
+    half3 rd = input.read(clampCoord(p + int2(-1,  0), width, height)).rgb;
     half4 center = input.read(gid);
-    half3 e = center.rgb;
-    half3 f = input.read(clampCoord(p + int2( 1,  0), width, height)).rgb;
-    half3 g = input.read(clampCoord(p + int2(-1,  1), width, height)).rgb;
-    half3 h = input.read(clampCoord(p + int2( 0,  1), width, height)).rgb;
-    half3 i = input.read(clampCoord(p + int2( 1,  1), width, height)).rgb;
+    half3 re = center.rgb;
+    half3 rf = input.read(clampCoord(p + int2( 1,  0), width, height)).rgb;
+    half3 rg = input.read(clampCoord(p + int2(-1,  1), width, height)).rgb;
+    half3 rh = input.read(clampCoord(p + int2( 0,  1), width, height)).rgb;
+    half3 ri = input.read(clampCoord(p + int2( 1,  1), width, height)).rgb;
+
+    half3 mnRaw, mxRaw;
+    if (isHDR) {
+        half3 mnC = min(min(min(rd, re), min(rf, rb)), rh);
+        half3 mxC = max(max(max(rd, re), max(rf, rb)), rh);
+        mnRaw = max(half3(0.0h), min(min(min(mnC, ra), min(rc, rg)), ri));
+        mxRaw = max(half3(0.0h), max(max(max(mxC, ra), max(rc, rg)), ri));
+    }
+
+    half3 a = isHDR ? hdrCompress(ra) : ra;
+    half3 b = isHDR ? hdrCompress(rb) : rb;
+    half3 c = isHDR ? hdrCompress(rc) : rc;
+    half3 d = isHDR ? hdrCompress(rd) : rd;
+    half3 e = isHDR ? hdrCompress(re) : re;
+    half3 f = isHDR ? hdrCompress(rf) : rf;
+    half3 g = isHDR ? hdrCompress(rg) : rg;
+    half3 h = isHDR ? hdrCompress(rh) : rh;
+    half3 i = isHDR ? hdrCompress(ri) : ri;
 
     half3 mnRGB = min(min(min(d, e), min(f, b)), h);
     half3 mxRGB = max(max(max(d, e), max(f, b)), h);
@@ -431,5 +485,27 @@ kernel void contrastAdaptiveSharpening(
     half3 sharpened = ((b + d + f + h) * weight + e) / (1.0h + 4.0h * weight);
     sharpened = clamp(sharpened, mnRGB2, mxRGB2);
 
-    output.write(half4(clampColor(sharpened), center.a), gid);
+    if (isHDR) {
+        output.write(half4(clamp(hdrExpand(sharpened), mnRaw, mxRaw), center.a), gid);
+    } else {
+        output.write(half4(clampColor(sharpened), center.a), gid);
+    }
+}
+
+kernel void contrastAdaptiveSharpening(
+    texture2d<half, access::read> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant SharpenParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    contrastAdaptiveSharpeningRun<false>(input, output, params, gid);
+}
+
+kernel void contrastAdaptiveSharpeningHDR(
+    texture2d<half, access::read> input [[texture(0)]],
+    texture2d<half, access::write> output [[texture(1)]],
+    constant SharpenParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    contrastAdaptiveSharpeningRun<true>(input, output, params, gid);
 }
