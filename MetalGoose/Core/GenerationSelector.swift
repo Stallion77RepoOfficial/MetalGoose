@@ -70,8 +70,8 @@ struct GenerationChoice: Sendable, Equatable {
 ///   ladder whose calls take their share of an interval, which a faster or slower capture rate moves up or down; where
 ///   none does, the coarsest, which misses the fewest pairs.
 /// - An engine is used once it is ready. A session at a size whose model the system has not built takes a second or
-///   two to start, so the rung whose model is built — the shapes VideoProcessing ships are built at launch
-///   (`NeuralModelCache`) — serves meanwhile, and the rung wanted takes over the moment it has been built. With no rung
+///   two to start, so the rung whose model is built — precompiled once per macOS build and persisted in
+///   `NeuralModelCache` — serves meanwhile, and the rung wanted takes over the moment it has been built. With no rung
 ///   built, for the midpoint MetalFX stands in, after a short wait that spares it a start-up when the session starts
 ///   quickly; for the quarters nothing does, since nothing else makes four.
 /// - Where no engine keeps up, the one that comes nearest makes the images all the same: the Neural Engine if a session
@@ -168,7 +168,7 @@ struct GenerationSelector {
     /// takes the midpoint over from it, and how long MetalFX waits for a Neural Engine session that has not started before
     /// standing in for it.
     private static let dwell: CFTimeInterval = 10
-    private static let block: CFTimeInterval = 30
+    private static let block: CFTimeInterval = 10
     private static let grace: CFTimeInterval = 0.4
 
     // MARK: State

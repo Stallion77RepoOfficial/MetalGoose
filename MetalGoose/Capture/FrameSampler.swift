@@ -18,22 +18,13 @@ enum FrameSampler {
     /// capture thread for every frame, so its cost must stay flat as resolution rises. A
     /// frame whose signature matches is verified against the retained preceding surface;
     /// detail between grid points must not be discarded as a duplicate.
-    ///
-    /// The two outputs want opposite things from the same walk. The hash wants the sharpest
-    /// sample it can get, so it reads the grid point itself. The luma statistic feeds a
-    /// scene-cut test and wants the opposite: a single pixel per grid point aliases badly
-    /// once the frame is much larger than the grid, and detail finer than the sample spacing
-    /// — a pixel-scale checkerboard, dense text — swings a sample the full range as it
-    /// moves, which reads as a cut in content that never cut. Averaging a small block around
-    /// each point resolves that structure into its mean at a cost that is still a constant
-    /// multiple of the grid rather than of the frame.
-    ///
-    /// The block is that multiplier, and this walk runs on the capture thread inside an
-    /// IOSurface lock for every frame the stream delivers — up to 240 a second — and before
-    /// the duplicate test that discards most of them. A 4x4 block made it 65k strided reads
-    /// per frame; 2x2 resolves the same pixel-scale structure for a quarter of that, since
-    /// anything finer than two pixels is what the aliasing was.
     private static let blockSpan = 2
+
+    struct Result {
+        let signature: UInt64
+        let contentCount: ContentResolution.Count?
+        let matchesPrevious: Bool
+    }
 
     /// Verify equal fingerprints against retained pixels (BGRA8 or RGBA16Float) without an image copy.
     /// Padding is excluded and different strides are supported.
@@ -47,15 +38,11 @@ enum FrameSampler {
         guard bytesPerElement > 0,
               IOSurfaceLock(surface, .readOnly, nil) == 0 else { return false }
         defer { IOSurfaceUnlock(surface, .readOnly, nil) }
-        guard IOSurfaceLock(previous, .readOnly, nil) == 0 else { return false }
-        defer { IOSurfaceUnlock(previous, .readOnly, nil) }
-        let stride = IOSurfaceGetBytesPerRow(surface), oldStride = IOSurfaceGetBytesPerRow(previous)
-        let bytes = width * bytesPerElement
-        guard stride >= bytes, oldStride >= bytes else { return false }
-        let current = IOSurfaceGetBaseAddress(surface), old = IOSurfaceGetBaseAddress(previous)
-        if stride == bytes, oldStride == bytes { return memcmp(current, old, bytes * height) == 0 }
-        for y in 0..<height where memcmp(current + y * stride, old + y * oldStride, bytes) != 0 { return false }
-        return true
+        return compareAlreadyLocked(surface: surface, width: width, height: height,
+                                    bytesPerElement: bytesPerElement,
+                                    bytesPerRow: IOSurfaceGetBytesPerRow(surface),
+                                    base: IOSurfaceGetBaseAddress(surface),
+                                    to: previous)
     }
 
     /// Samples `surface` into a caller-owned `luma` buffer (`lumaCount` bytes) under a single IOSurface lock,
@@ -63,6 +50,16 @@ enum FrameSampler {
     /// 16-bit half-float HDR surfaces.
     static func sample(_ surface: IOSurfaceRef, luma: inout [UInt8],
                        testContent: Bool = false) -> (signature: UInt64, contentCount: ContentResolution.Count?)? {
+        guard let result = sample(surface, previous: nil, lastSignature: nil,
+                                  luma: &luma, testContent: testContent) else { return nil }
+        return (result.signature, result.contentCount)
+    }
+
+    /// Samples `surface` and (when `signature == lastSignature` and `previous` is provided) verifies exact
+    /// pixel equality under the same single `IOSurfaceLock` on `surface`, avoiding a second lock/unlock
+    /// round-trip on every repeated frame.
+    static func sample(_ surface: IOSurfaceRef, previous: IOSurfaceRef?, lastSignature: UInt64?,
+                       luma: inout [UInt8], testContent: Bool = false) -> Result? {
         guard IOSurfaceLock(surface, .readOnly, nil) == kIOReturnSuccess else { return nil }
         defer { IOSurfaceUnlock(surface, .readOnly, nil) }
 
@@ -71,96 +68,141 @@ enum FrameSampler {
         let bytesPerRow = IOSurfaceGetBytesPerRow(surface)
         let pixelFormat = IOSurfaceGetPixelFormat(surface)
         let isHDR = pixelFormat == kCVPixelFormatType_64RGBAHalf
-        let minimumRowBytes = width * (isHDR ? 8 : 4)
+        let bytesPerElement = isHDR ? 8 : 4
+        let minimumRowBytes = width * bytesPerElement
         guard width > 0, height > 0, bytesPerRow >= minimumRowBytes else { return nil }
 
         if luma.count != lumaCount { luma = [UInt8](repeating: 0, count: lumaCount) }
 
+        let rawBase = IOSurfaceGetBaseAddress(surface)
         let blockArea = blockSpan * blockSpan
         var hash: UInt64 = 0xcbf29ce484222325
 
-        // Precompute the 64 column coordinates once rather than dividing 4,096 times inside the loop.
-        var xCoords = [Int](repeating: 0, count: gridSize)
-        for gx in 0..<gridSize { xCoords[gx] = (width - 1) * gx / (gridSize - 1) }
+        // Stack-allocated precomputed x and x+1 offsets avoid heap allocations and per-pixel bounds clamps.
+        let contentCount: ContentResolution.Count? = withUnsafeTemporaryAllocation(of: Int.self, capacity: gridSize * 2) { coords in
+            let x0Buf = coords.baseAddress!
+            let x1Buf = x0Buf + gridSize
+            let maxX = width - 1
+            for gx in 0..<gridSize {
+                let x = maxX * gx / (gridSize - 1)
+                x0Buf[gx] = x * 4
+                x1Buf[gx] = min(maxX, x + 1) * 4
+            }
 
-        if isHDR {
-            let halfBase = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt16.self)
-            let halfsPerRow = bytesPerRow / 2
+            if isHDR {
+                let halfBase = rawBase.assumingMemoryBound(to: UInt16.self)
+                let halfsPerRow = bytesPerRow / 2
+                @inline(__always)
+                func hdrLuma(_ p: UnsafePointer<UInt16>) -> Int {
+                    let r = Float(Float16(bitPattern: p[0]))
+                    let g = Float(Float16(bitPattern: p[1]))
+                    let b = Float(Float16(bitPattern: p[2]))
+                    let raw = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    let linear = raw.isFinite ? max(0 as Float, raw) : 0
+                    let perceptual = sqrt(linear / (1.0 + linear))
+                    return Int(min(255.0, perceptual * 255.0))
+                }
+
+                luma.withUnsafeMutableBufferPointer { lumaBuffer in
+                    let maxY = height - 1
+                    for gy in 0..<gridSize {
+                        let y = maxY * gy / (gridSize - 1)
+                        let y1 = min(maxY, y + 1)
+                        let row0 = halfBase + y * halfsPerRow
+                        let row1 = halfBase + y1 * halfsPerRow
+                        let rowBase = gy * gridSize
+
+                        for gx in 0..<gridSize {
+                            let o0 = x0Buf[gx]
+                            let o1 = x1Buf[gx]
+                            let p00 = row0 + o0
+                            let value = UnsafeRawPointer(p00).loadUnaligned(as: UInt64.self)
+                            hash = (hash ^ value) &* 0x100000001b3
+
+                            let sum = hdrLuma(p00)
+                                    + hdrLuma(row0 + o1)
+                                    + hdrLuma(row1 + o0)
+                                    + hdrLuma(row1 + o1)
+                            lumaBuffer[rowBase + gx] = UInt8(min(255, sum / blockArea))
+                        }
+                    }
+                }
+
+                return testContent && width >= 8 && height >= 8
+                    ? ContentResolution.countFloat16(halfBase, width: width, height: height, bytesPerRow: bytesPerRow)
+                    : nil
+            }
+
+            let base = rawBase.assumingMemoryBound(to: UInt8.self)
             @inline(__always)
-            func hdrLuma(_ p: UnsafePointer<UInt16>) -> Int {
-                let r = Float(Float16(bitPattern: p[0]))
-                let g = Float(Float16(bitPattern: p[1]))
-                let b = Float(Float16(bitPattern: p[2]))
-                let raw = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                let linear = raw.isFinite ? max(0 as Float, raw) : 0
-                let perceptual = sqrt(linear / (1.0 + linear))
-                return Int(min(255.0, perceptual * 255.0))
+            func bgraLuma(_ px: UInt32) -> Int {
+                Int((((px >> 16) & 0xFF) * 54 + ((px >> 8) & 0xFF) * 183 + (px & 0xFF) * 19) >> 8)
             }
 
             luma.withUnsafeMutableBufferPointer { lumaBuffer in
+                let maxY = height - 1
                 for gy in 0..<gridSize {
-                    let y = (height - 1) * gy / (gridSize - 1)
-                    let y1 = min(height - 1, y + 1)
-                    let row0 = halfBase + y * halfsPerRow
-                    let row1 = halfBase + y1 * halfsPerRow
+                    let y = maxY * gy / (gridSize - 1)
+                    let y1 = min(maxY, y + 1)
+                    let row0 = rawBase + y * bytesPerRow
+                    let row1 = rawBase + y1 * bytesPerRow
                     let rowBase = gy * gridSize
 
                     for gx in 0..<gridSize {
-                        let x = xCoords[gx]
-                        let p00 = row0 + x * 4
-                        let value = UInt64(p00[0]) | (UInt64(p00[1]) << 16)
-                                  | (UInt64(p00[2]) << 32) | (UInt64(p00[3]) << 48)
-                        hash = (hash ^ value) &* 0x100000001b3
+                        let o0 = x0Buf[gx]
+                        let o1 = x1Buf[gx]
+                        let px00 = row0.loadUnaligned(fromByteOffset: o0, as: UInt32.self)
+                        hash = (hash ^ UInt64(px00)) &* 0x100000001b3
 
-                        let x1Offset = min(width - 1, x + 1) * 4
-                        let sum = hdrLuma(p00)
-                                + hdrLuma(row0 + x1Offset)
-                                + hdrLuma(row1 + x * 4)
-                                + hdrLuma(row1 + x1Offset)
+                        let px01 = row0.loadUnaligned(fromByteOffset: o1, as: UInt32.self)
+                        let px10 = row1.loadUnaligned(fromByteOffset: o0, as: UInt32.self)
+                        let px11 = row1.loadUnaligned(fromByteOffset: o1, as: UInt32.self)
+                        let sum = bgraLuma(px00) + bgraLuma(px01) + bgraLuma(px10) + bgraLuma(px11)
                         lumaBuffer[rowBase + gx] = UInt8(min(255, sum / blockArea))
                     }
                 }
             }
 
-            let contentCount = testContent && width >= 8 && height >= 8
-                ? ContentResolution.countFloat16(halfBase, width: width, height: height, bytesPerRow: bytesPerRow)
+            return testContent && width >= 8 && height >= 8
+                ? ContentResolution.count(base, width: width, height: height, bytesPerRow: bytesPerRow)
                 : nil
-            return (hash, contentCount)
         }
 
-        let base = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+        let matchesPrevious: Bool
+        if let previous, let lastSignature, hash == lastSignature {
+            matchesPrevious = compareAlreadyLocked(surface: surface, width: width, height: height,
+                                                   bytesPerElement: bytesPerElement,
+                                                   bytesPerRow: bytesPerRow, base: rawBase, to: previous)
+        } else {
+            matchesPrevious = false
+        }
+        return Result(signature: hash, contentCount: contentCount, matchesPrevious: matchesPrevious)
+    }
 
-        luma.withUnsafeMutableBufferPointer { lumaBuffer in
-            for gy in 0..<gridSize {
-                let y = (height - 1) * gy / (gridSize - 1)
-                let y1 = min(height - 1, y + 1)
-                let row0 = base + y * bytesPerRow
-                let row1 = base + y1 * bytesPerRow
-                let rowBase = gy * gridSize
+    private static func compareAlreadyLocked(surface: IOSurfaceRef, width: Int, height: Int,
+                                             bytesPerElement: Int, bytesPerRow: Int,
+                                             base current: UnsafeMutableRawPointer,
+                                             to previous: IOSurfaceRef) -> Bool {
+        guard width == IOSurfaceGetWidth(previous), height == IOSurfaceGetHeight(previous),
+              IOSurfaceGetPixelFormat(surface) == IOSurfaceGetPixelFormat(previous) else { return false }
+        if IOSurfaceGetID(surface) == IOSurfaceGetID(previous) { return true }
+        guard IOSurfaceLock(previous, .readOnly, nil) == 0 else { return false }
+        defer { IOSurfaceUnlock(previous, .readOnly, nil) }
 
-                for gx in 0..<gridSize {
-                    let x = xCoords[gx]
-                    let p00 = row0 + x * 4
-                    let value = UInt32(p00[0]) | (UInt32(p00[1]) << 8)
-                              | (UInt32(p00[2]) << 16) | (UInt32(p00[3]) << 24)
-                    hash = (hash ^ UInt64(value)) &* 0x100000001b3
+        let oldStride = IOSurfaceGetBytesPerRow(previous)
+        let bytes = width * bytesPerElement
+        guard bytesPerRow >= bytes, oldStride >= bytes else { return false }
+        let old = IOSurfaceGetBaseAddress(previous)
 
-                    let x1Offset = min(width - 1, x + 1) * 4
-                    let p01 = row0 + x1Offset
-                    let p10 = row1 + x * 4
-                    let p11 = row1 + x1Offset
-                    let sum = Int((UInt16(p00[2]) * 54 + UInt16(p00[1]) * 183 + UInt16(p00[0]) * 19) >> 8)
-                            + Int((UInt16(p01[2]) * 54 + UInt16(p01[1]) * 183 + UInt16(p01[0]) * 19) >> 8)
-                            + Int((UInt16(p10[2]) * 54 + UInt16(p10[1]) * 183 + UInt16(p10[0]) * 19) >> 8)
-                            + Int((UInt16(p11[2]) * 54 + UInt16(p11[1]) * 183 + UInt16(p11[0]) * 19) >> 8)
-                    lumaBuffer[rowBase + gx] = UInt8(min(255, sum / blockArea))
-                }
+        // Spot-check 8 distributed rows first to reject hash collisions in microseconds before scanning megabytes.
+        if height >= 16 {
+            for probe in 0..<8 {
+                let y = (height - 1) * probe / 7
+                if memcmp(current + y * bytesPerRow, old + y * oldStride, bytes) != 0 { return false }
             }
         }
-
-        let contentCount = testContent && width >= 8 && height >= 8
-            ? ContentResolution.count(base, width: width, height: height, bytesPerRow: bytesPerRow)
-            : nil
-        return (hash, contentCount)
+        if bytesPerRow == bytes, oldStride == bytes { return memcmp(current, old, bytes * height) == 0 }
+        for y in 0..<height where memcmp(current + y * bytesPerRow, old + y * oldStride, bytes) != 0 { return false }
+        return true
     }
 }

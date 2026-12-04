@@ -27,6 +27,10 @@ enum TargetWindowFinder {
     static func topWindow(ofProcess pid: pid_t) -> TargetWindow? {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return topWindow(ofProcess: pid, in: list)
+    }
+
+    static func topWindow(ofProcess pid: pid_t, in list: [[String: Any]]) -> TargetWindow? {
         let displays = ScreenGeometry.displayBounds
 
         var raised: TargetWindow?

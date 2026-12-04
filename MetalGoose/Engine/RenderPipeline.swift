@@ -46,6 +46,16 @@ final class RenderPipeline: @unchecked Sendable {
 
     private var spatialScaler: (any MTL4FXSpatialScaler)?
     private var upscaled: (any MTLTexture)?
+    private struct UpscaledCache: Equatable {
+        let textureID: ObjectIdentifier
+        let written: UInt64
+        let inputWidth: Int
+        let inputHeight: Int
+        let outputWidth: Int
+        let outputHeight: Int
+        let format: MTLPixelFormat
+    }
+    private var upscaledCache: UpscaledCache?
 
     /// Kept ahead of asynchronous display feedback so consecutive ticks cannot submit the same image.
     /// PresentationCounter requests a retry if the compositor drops the latest submission.
@@ -83,6 +93,7 @@ final class RenderPipeline: @unchecked Sendable {
     func reset() {
         spatialScaler = nil
         upscaled = nil
+        upscaledCache = nil
         stability.reset()
         delay.reset()
         cadence.reset()
@@ -227,9 +238,11 @@ final class RenderPipeline: @unchecked Sendable {
 
         // Only now, with the image known to be shown: a pass for one that is not would be spent for nothing.
         let shown: any MTLTexture
+        let captureUpscaleKey: (textureID: ObjectIdentifier, written: UInt64)?
         switch content.picture {
         case .capture(let texture):
             shown = texture
+            captureUpscaleKey = content.captures.first.map { (ObjectIdentifier(texture as AnyObject), $0.written) }
         case .generated(let blend):
             guard let blended = stability.blend(blend.image, previous: blend.previous, next: blend.next, phase: blend.phase,
                                                 motion: blend.motion, command: command) else {
@@ -237,9 +250,11 @@ final class RenderPipeline: @unchecked Sendable {
                 return isActiveWindow()
             }
             shown = blended
+            captureUpscaleKey = nil
         }
-        guard encodePresent(shown, graphics: graphics, to: drawable.texture, upscaling: config.upscaling,
-                            magnification: content.captures.first?.magnification, command: command) else {
+        guard encodePresent(shown, captureUpscaleKey: captureUpscaleKey, graphics: graphics, to: drawable.texture,
+                            upscaling: config.upscaling, magnification: content.captures.first?.magnification,
+                            command: command) else {
             command.commit()
             return isActiveWindow()
         }
@@ -477,8 +492,10 @@ final class RenderPipeline: @unchecked Sendable {
     /// Content an app drew at half the window's pixels and showed as blocks (`magnification`) is shown so again where the
     /// drawable is twice its size and nothing scales it up, as the app's own window showed it; the bilinear present made it
     /// softer.
-    private func encodePresent(_ content: any MTLTexture, graphics: OverlayGraphics.Snapshot, to target: any MTLTexture,
-                                upscaling: Bool, magnification: ContentResolution.Magnification?, command: GPUCommand) -> Bool {
+    private func encodePresent(_ content: any MTLTexture,
+                               captureUpscaleKey: (textureID: ObjectIdentifier, written: UInt64)?,
+                               graphics: OverlayGraphics.Snapshot, to target: any MTLTexture,
+                               upscaling: Bool, magnification: ContentResolution.Magnification?, command: GPUCommand) -> Bool {
         var source = content
         let growsInBothDimensions = target.width >= content.width && target.height >= content.height
         let sameSize = target.width == content.width && target.height == content.height
@@ -492,17 +509,28 @@ final class RenderPipeline: @unchecked Sendable {
         // During an async HDR↔SDR display switch, old-format frames left in the ring must skip MetalFX
         // (which requires identical input/output formats) and go through the render pass instead.
         if upscaling, growsInBothDimensions, !sameSize, content.pixelFormat == format {
-            if let output = gpu.ensureTexture(&upscaled, width: target.width, height: target.height,
-                                              pixelFormat: format,
-                                              usage: [.shaderRead, .shaderWrite, .renderTarget]),
-               let scaler = gpu.ensureSpatialScaler(&spatialScaler, inputWidth: content.width, inputHeight: content.height,
-                                                    outputWidth: target.width, outputHeight: target.height,
-                                                    pixelFormat: format) {
+            let cacheEntry = captureUpscaleKey.map {
+                UpscaledCache(textureID: $0.textureID, written: $0.written,
+                              inputWidth: content.width, inputHeight: content.height,
+                              outputWidth: target.width, outputHeight: target.height, format: format)
+            }
+            if let cacheEntry, cacheEntry == upscaledCache, let cached = upscaled {
+                source = cached
+            } else if let output = gpu.ensureTexture(&upscaled, width: target.width, height: target.height,
+                                                     pixelFormat: format,
+                                                     usage: [.shaderRead, .shaderWrite, .renderTarget]),
+                      let scaler = gpu.ensureSpatialScaler(&spatialScaler, inputWidth: content.width, inputHeight: content.height,
+                                                           outputWidth: target.width, outputHeight: target.height,
+                                                           pixelFormat: format) {
                 gpu.encodeUpscale(scaler, from: content, to: output, on: command)
+                upscaledCache = cacheEntry
                 source = output
             } else {
+                upscaledCache = nil
                 shared.errors.report(.spatialScalerFailed)
             }
+        } else {
+            upscaledCache = nil
         }
 
         // The drawable is made resident by its layer's own residency set (`RenderDriver`), not by the command buffer.

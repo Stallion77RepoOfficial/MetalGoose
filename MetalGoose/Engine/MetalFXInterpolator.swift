@@ -107,8 +107,8 @@ final class MetalFXInterpolator: @unchecked Sendable {
               let (output, lease) = nextOutput(width: width, height: height, pixelFormat: format),
               let command = gpu.interpolation.makeCommand("MetalGoose interpolation") else { return }
 
-        // The captures and the field are written on the capture lane.
-        command.wait(for: gpu.capture, value: max(previous.written, next.written, field.written))
+        // The captures are written on the capture lane; the motion field was already committed ahead of this on `gpu.interpolation`.
+        command.wait(for: gpu.capture, value: max(previous.written, next.written))
         for held in [previous.lease, next.lease, field.lease, lease] { command.retain(held) }
 
         if !flatDepthIsCleared {

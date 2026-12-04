@@ -23,7 +23,8 @@ import Foundation
 ///   the real frame than a plain mix of the two captures (at 640x360 from a 720p capture: 36.2 dB against 38.5 for the mix),
 ///   so there is no rung there.
 ///
-/// VideoProcessing ships the network in ten shapes (`shipped`); all ten are built at launch (`NeuralModelCache`). Where the
+/// VideoProcessing ships the network in ten shapes (`shipped`); the ladder-reachable shapes are precompiled once per
+/// macOS build and persisted (`NeuralModelCache`). Where the
 /// frame's proportions are no family's, the nearest shape is added last if it is close enough. The sizes are a ladder,
 /// finest first, that depends on the frame alone. Which rung is in use is decided by `GenerationSelector` from how long a
 /// call takes at each, and moving between rungs does not touch the frames the pipeline holds, only the session the Neural

@@ -73,10 +73,8 @@ final class OverlayWindowManager {
     private var pollTimer: Timer?
     private var screenParametersDirty = false
 
-    /// How often the captured window is looked at again. Position and size come from the window
-    /// server, one small synchronous call, and the overlay should follow a dragged or resized window
-    /// within a few frames rather than a second behind it.
-    private static let pollInterval: TimeInterval = 0.1
+    /// How often the captured window is looked at again via one consolidated WindowServer snapshot.
+    private static let pollInterval: TimeInterval = 0.15
 
     // MARK: - Geometry
 
@@ -286,13 +284,12 @@ final class OverlayWindowManager {
 
     /// WindowServer lists these front to back. Higher-level windows need application capture, and same-level
     /// children such as sheets already appear in single-window capture. Both can receive a mapped click.
-    private func windowsAboveTarget(_ frame: CGRect, layer: Int, includeInputWindows: Bool) -> (windows: [TargetWindow], covered: Bool) {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], targetWindowID) as? [[String: Any]] else {
-            return ([], false)
-        }
+    private func windowsAboveTarget(_ frame: CGRect, layer: Int, includeInputWindows: Bool,
+                                    in onScreenList: [[String: Any]]) -> (windows: [TargetWindow], covered: Bool) {
         var windows: [TargetWindow] = []
         var covered = false
-        for info in list {
+        for info in onScreenList {
+            if (info[kCGWindowNumber as String] as? CGWindowID) == targetWindowID { break }
             let higher = ((info[kCGWindowLayer as String] as? Int) ?? 0) > layer
             guard (info[kCGWindowOwnerPID as String] as? Int32) == targetPID,
                   includeInputWindows || higher,
@@ -321,25 +318,43 @@ final class OverlayWindowManager {
         onPresentingChange?(presenting)
     }
 
-    /// Re-reads the captured window and brings the overlay into line with it.
+    private func findTargetInfo(id: CGWindowID, in list: [[String: Any]]) -> [String: Any]? {
+        list.first {
+            ($0[kCGWindowNumber as String] as? UInt32) == id
+                && ($0[kCGWindowOwnerPID as String] as? Int32) == targetPID
+        }
+    }
+
+    /// Re-reads the captured window and brings the overlay into line with it using a single
+    /// consolidated WindowServer query (skipped completely while the target app is not frontmost).
     func refresh() {
         guard let window, let view, targetPID != 0 else { return }
+        guard targetIsFrontmost else {
+            applyPresenting(false)
+            return
+        }
 
-        var info = windowInfo()
-        let currentOnScreen = (info?[kCGWindowIsOnscreen as String] as? Bool) == true
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let onScreenList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            applyPresenting(false)
+            return
+        }
+
+        var info = findTargetInfo(id: targetWindowID, in: onScreenList)
+        let currentOnScreen = info != nil
 
         // Follow when a multi-window target (e.g. game launcher -> game window) opens or promotes
         // a new ordinary layer-0 main window while active.
-        if followsTopWindow, targetIsFrontmost,
-           let top = TargetWindowFinder.topWindow(ofProcess: targetPID),
+        if followsTopWindow,
+           let top = TargetWindowFinder.topWindow(ofProcess: targetPID, in: onScreenList),
            top.id != targetWindowID {
-            let immediate = info == nil || !currentOnScreen
+            let immediate = !currentOnScreen
             if immediate {
                 targetWindowID = top.id
                 pendingTopWindowID = 0
                 pendingTopWindowHits = 0
                 onTargetWindowChanged?(top.id)
-                info = windowInfo()
+                info = findTargetInfo(id: targetWindowID, in: onScreenList)
             } else {
                 if pendingTopWindowID == top.id {
                     pendingTopWindowHits += 1
@@ -352,7 +367,7 @@ final class OverlayWindowManager {
                     pendingTopWindowID = 0
                     pendingTopWindowHits = 0
                     onTargetWindowChanged?(top.id)
-                    info = windowInfo()
+                    info = findTargetInfo(id: targetWindowID, in: onScreenList)
                 }
             }
         } else {
@@ -367,10 +382,9 @@ final class OverlayWindowManager {
             return
         }
 
-        // A window the user has switched away from is still "on screen" as far as the window server
-        // is concerned, so that alone never notices they left — frontmost status is what does.
-        let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) == true
-        applyPresenting(onScreen && targetIsFrontmost)
+        // The snapshot only contains on-screen windows and `targetIsFrontmost` was checked above.
+        let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? true
+        applyPresenting(onScreen)
         guard isPresenting else { return }
 
         let cgFrame = CGRect(x: x, y: y, width: width, height: height)
@@ -405,7 +419,7 @@ final class OverlayWindowManager {
         let output = ScreenGeometry.cgFrame(from: frame)
         let mapping = alignsPointer ? PointerMapping(window: cgFrame, output: output) : nil
         let above = windowsAboveTarget(cgFrame, layer: (info[kCGWindowLayer as String] as? Int) ?? 0,
-                                      includeInputWindows: mapping != nil)
+                                       includeInputWindows: mapping != nil, in: onScreenList)
         let request = FollowRequest(target: target, covered: above.covered)
         if followTracker.shouldSend(request, now: CACurrentMediaTime()) {
             onTargetChanged?(target, above.covered)

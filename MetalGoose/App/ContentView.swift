@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var settings: CaptureSettings
     @ObservedObject var permissions: PermissionManager
+    @ObservedObject var modelPrecompiler: NeuralModelPrecompiler
     @ObservedObject var controller: ScalingController
     @StateObject private var updater = AutoUpdater.shared
 
@@ -17,6 +18,7 @@ struct ContentView: View {
     }
 
     private var permissionsGranted: Bool { controller.permissionsAllowScaling }
+    private var appReady: Bool { controller.canStartScaling }
 
     var body: some View {
         NavigationSplitView {
@@ -88,14 +90,22 @@ struct ContentView: View {
                         .padding(.bottom, 8)
                 }
 
+                if modelPrecompiler.isSupported && !modelPrecompiler.isReady {
+                    NeuralModelBanner(precompiler: modelPrecompiler,
+                                      isSessionActive: controller.isActive || controller.isTransitioning) { message in
+                        controller.alertMessage = message
+                    }
+                    .padding(.bottom, 8)
+                }
+
                 header
 
                 HStack(alignment: .top, spacing: 20) {
                     leftColumn
+                        .disabled(!appReady || controller.isTransitioning)
+                        .opacity(appReady ? 1.0 : 0.5)
                     rightColumn
                 }
-                .disabled(!permissionsGranted || controller.isTransitioning)
-                .opacity(permissionsGranted ? 1.0 : 0.5)
             }
             .padding(24)
         }
@@ -117,7 +127,7 @@ struct ContentView: View {
                 Button("Start Scaling") { controller.startCountdown() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(!permissionsGranted || controller.isTransitioning)
+                    .disabled(!appReady || controller.isTransitioning)
             }
         }
         .padding(.bottom, 10)
@@ -157,22 +167,26 @@ struct ContentView: View {
 
     private var rightColumn: some View {
         VStack(spacing: 16) {
-            if settings.isUpscaling {
-                ConfigPanel(title: "MGUP-1 Settings") {
-                    PickerRow(label: "Sharpening", selection: $settings.sharpening)
+            Group {
+                if settings.isUpscaling {
+                    ConfigPanel(title: "MGUP-1 Settings") {
+                        PickerRow(label: "Sharpening", selection: $settings.sharpening)
+                    }
+                }
+
+                ConfigPanel(title: "Display Settings") {
+                    ToggleRow(label: "Show MG HUD", isOn: $settings.showMGHUD)
+                    ToggleRow(label: "Align Pointer", isOn: $settings.alignPointer)
+                    ToggleRow(label: "VSync", isOn: $settings.vsync)
+                    ToggleRow(label: "VRR", isOn: $settings.vrr)
+                    ToggleRow(label: "Triple Buffering", isOn: $settings.tripleBuffering)
+                        .disabled(controller.isActive)
+                    ToggleRow(label: "HDR", isOn: $settings.hdr)
+                        .disabled(controller.isActive)
                 }
             }
-
-            ConfigPanel(title: "Display Settings") {
-                ToggleRow(label: "Show MG HUD", isOn: $settings.showMGHUD)
-                ToggleRow(label: "Align Pointer", isOn: $settings.alignPointer)
-                ToggleRow(label: "VSync", isOn: $settings.vsync)
-                ToggleRow(label: "VRR", isOn: $settings.vrr)
-                ToggleRow(label: "Triple Buffering", isOn: $settings.tripleBuffering)
-                    .disabled(controller.isActive)
-                ToggleRow(label: "HDR", isOn: $settings.hdr)
-                    .disabled(controller.isActive)
-            }
+            .disabled(!appReady || controller.isTransitioning)
+            .opacity(appReady ? 1.0 : 0.5)
 
             ConfigPanel(title: "Maintenance") {
                 Button {
@@ -180,7 +194,15 @@ struct ContentView: View {
                 } label: {
                     Text("Clear Metal Cache").frame(maxWidth: .infinity)
                 }
-                .disabled(controller.isActive)
+                .disabled(!appReady || controller.isActive || controller.isTransitioning)
+                .opacity(appReady ? 1.0 : 0.5)
+
+                if modelPrecompiler.isSupported {
+                    CompileModelsButton(precompiler: modelPrecompiler,
+                                        isSessionActive: controller.isActive || controller.isTransitioning) { message in
+                        controller.alertMessage = message
+                    }
+                }
             }
         }
     }

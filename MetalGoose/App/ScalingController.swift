@@ -27,10 +27,12 @@ final class ScalingController: ObservableObject {
     @Published private(set) var isTransitioning = false
 
     private let permissions: PermissionManager
+    private let modelPrecompiler: NeuralModelPrecompiler
     private let session: ScalingSession
 
     private var countdownTimer: Timer?
     private var updateObserver: AnyCancellable?
+    private var compileObserver: AnyCancellable?
 
     private var lastHotkeyTime: CFTimeInterval = 0
 
@@ -42,12 +44,16 @@ final class ScalingController: ObservableObject {
     /// when the user comes to MetalGoose itself (`showMainWindowIfPutAway`). A window the user closed stays closed.
     private var mainWindowPutAway = false
 
-    init(settings: CaptureSettings, permissions: PermissionManager) {
+    init(settings: CaptureSettings, permissions: PermissionManager, modelPrecompiler: NeuralModelPrecompiler) {
         self.permissions = permissions
+        self.modelPrecompiler = modelPrecompiler
         self.session = ScalingSession(settings: settings)
 
         updateObserver = AutoUpdater.shared.$state.sink { [weak self] state in
             if state.blocksScalingStart { self?.cancelCountdown() }
+        }
+        compileObserver = modelPrecompiler.$isCompiling.sink { [weak self] compiling in
+            if compiling { self?.cancelCountdown() }
         }
 
         // The start/stop shortcut stays available after the settings window closes.
@@ -102,18 +108,28 @@ final class ScalingController: ObservableObject {
         permissions.screenRecordingGranted && permissions.accessibilityGranted
     }
 
+    /// Required Neural Engine models must be compiled and idle before a session starts.
+    var modelsAllowScaling: Bool {
+        modelPrecompiler.isReady && !modelPrecompiler.isCompiling
+    }
+
+    /// True when all prerequisites (permissions and compiled Neural Engine models) are satisfied.
+    var canStartScaling: Bool {
+        permissionsAllowScaling && modelsAllowScaling
+    }
+
     private var hasBlockingPresentation: Bool {
         alertMessage != nil || AutoUpdater.shared.state.blocksScalingStart
             || NSApp.modalWindow != nil || mainWindow?.attachedSheet != nil
     }
 
     func startCountdown() {
-        guard phase == .idle, permissionsAllowScaling, !isTransitioning, !hasBlockingPresentation else { return }
+        guard phase == .idle, canStartScaling, !isTransitioning, !hasBlockingPresentation else { return }
         phase = .countingDown(5)
         countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, case .countingDown(let remaining) = self.phase else { return }
-                guard !self.hasBlockingPresentation else {
+                guard self.canStartScaling, !self.hasBlockingPresentation else {
                     self.cancelCountdown()
                     return
                 }
@@ -134,7 +150,7 @@ final class ScalingController: ObservableObject {
 
     private func start() {
         cancelCountdown()
-        guard !isActive, permissionsAllowScaling, !isTransitioning, !hasBlockingPresentation else { return }
+        guard !isActive, canStartScaling, !isTransitioning, !hasBlockingPresentation else { return }
         isTransitioning = true
         Task {
             defer { isTransitioning = false }
@@ -148,7 +164,7 @@ final class ScalingController: ObservableObject {
     }
 
     private func startSession() async {
-        guard permissionsAllowScaling, !hasBlockingPresentation else { return }
+        guard canStartScaling, !hasBlockingPresentation else { return }
         // Resolve the target before hiding our window. Ordering it out first can
         // activate an unrelated app and make it look like the user's chosen target.
         guard let app = NSWorkspace.shared.frontmostApplication,

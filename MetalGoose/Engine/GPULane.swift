@@ -46,8 +46,9 @@ final class GPULane: @unchecked Sendable {
 
     let queue: any MTL4CommandQueue
 
-    /// Signalled with the number of command buffers committed so far, after each of them.
+    /// Signalled with the number of command buffers committed so far, after each of them (when `signalsProgress` is true).
     let progress: any MTLSharedEvent
+    private let signalsProgress: Bool
 
     /// Command buffers committed so far. Belongs to the thread that encodes on this lane.
     private(set) var submitted: UInt64 = 0
@@ -71,6 +72,11 @@ final class GPULane: @unchecked Sendable {
         var residencyGeneration = 0
         /// The values passed by `ComputePass.setBytes`, which Metal 4 binds as buffer addresses.
         let constants: any MTLBuffer
+        /// Reusable per-command tracking buffers cleared on recycle to avoid per-frame heap allocations.
+        var retained: [AnyObject] = []
+        var handlers: [@Sendable (Bool) -> Void] = []
+        var waits: [(event: any MTLSharedEvent, value: UInt64)] = []
+        var usedAllocations: Set<ObjectIdentifier> = []
 
         static let constantsLength = 16 * 1024
 
@@ -88,6 +94,10 @@ final class GPULane: @unchecked Sendable {
             self.allocator = allocator
             self.residency = residency
             self.constants = constants
+            self.retained.reserveCapacity(8)
+            self.handlers.reserveCapacity(4)
+            self.waits.reserveCapacity(2)
+            self.usedAllocations.reserveCapacity(16)
         }
 
         func resetResidencyToConstants() {
@@ -102,7 +112,7 @@ final class GPULane: @unchecked Sendable {
         }
     }
 
-    init?(device: any MTLDevice, label: String, reports: GPUReports) {
+    init?(device: any MTLDevice, label: String, reports: GPUReports, signalsProgress: Bool = true) {
         let descriptor = MTL4CommandQueueDescriptor()
         descriptor.label = "MetalGoose \(label)"
         let tableDescriptor = MTL4ArgumentTableDescriptor()
@@ -114,6 +124,7 @@ final class GPULane: @unchecked Sendable {
               let table = try? device.makeArgumentTable(descriptor: tableDescriptor) else { return nil }
         self.queue = queue
         self.progress = progress
+        self.signalsProgress = signalsProgress
         self.table = table
         self.reports = reports
         self.device = device
@@ -146,7 +157,7 @@ final class GPULane: @unchecked Sendable {
 
     fileprivate func committed() -> UInt64 {
         submitted += 1
-        queue.signalEvent(progress, value: submitted)
+        if signalsProgress { queue.signalEvent(progress, value: submitted) }
         return submitted
     }
 
@@ -170,12 +181,7 @@ final class GPUCommand: @unchecked Sendable {
     let label: String
     fileprivate let slot: GPULane.Slot
 
-    /// Objects the GPU does not see that have to live as long as the command buffer: leases, pixel buffers.
-    private var retained: [AnyObject] = []
-    private var handlers: [@Sendable (Bool) -> Void] = []
-    private var waits: [(event: any MTLSharedEvent, value: UInt64)] = []
     private var constantsOffset = 0
-    private var usedAllocations: Set<ObjectIdentifier> = []
     private var residencyDirty = false
     private var openComputePass: ComputePass?
 
@@ -188,7 +194,7 @@ final class GPUCommand: @unchecked Sendable {
     /// Makes `allocation` resident for this command buffer and holds it until the command buffer has run.
     func use(_ allocation: any MTLAllocation) {
         let id = ObjectIdentifier(allocation as AnyObject)
-        usedAllocations.insert(id)
+        slot.usedAllocations.insert(id)
         if slot.committedAllocations[id] == nil {
             slot.residency.addAllocation(allocation)
             slot.committedAllocations[id] = allocation
@@ -198,21 +204,21 @@ final class GPUCommand: @unchecked Sendable {
 
     /// Holds `object` until the command buffer has run.
     func retain(_ object: AnyObject) {
-        retained.append(object)
+        slot.retained.append(object)
     }
 
     /// Runs `handler` once the command buffer has run, on the lane's completion queue.
     func onCompleted(_ handler: @escaping @Sendable (Bool) -> Void) {
-        handlers.append(handler)
+        slot.handlers.append(handler)
     }
 
     /// Has the GPU wait for the work of `other` up to `value` (`GPULane.submitted` after it) before this command buffer.
     func wait(for other: GPULane, value: UInt64) {
         guard other !== lane, value > 0 else { return }
-        if let index = waits.firstIndex(where: { $0.event === other.progress }) {
-            waits[index].value = max(waits[index].value, value)
+        if let index = slot.waits.firstIndex(where: { $0.event === other.progress }) {
+            slot.waits[index].value = max(slot.waits[index].value, value)
         } else {
-            waits.append((other.progress, value))
+            slot.waits.append((other.progress, value))
         }
     }
 
@@ -280,8 +286,8 @@ final class GPUCommand: @unchecked Sendable {
     func commit(presenting drawable: (any CAMetalDrawable)? = nil, at time: CFTimeInterval? = nil) -> UInt64 {
         endComputePassIfOpen()
         let constantsID = ObjectIdentifier(slot.constants as AnyObject)
-        if slot.committedAllocations.count > usedAllocations.count + 8 {
-            for (id, allocation) in slot.committedAllocations where id != constantsID && !usedAllocations.contains(id) {
+        if slot.committedAllocations.count > slot.usedAllocations.count + 8 {
+            for (id, allocation) in slot.committedAllocations where id != constantsID && !slot.usedAllocations.contains(id) {
                 slot.residency.removeAllocation(allocation)
                 slot.committedAllocations.removeValue(forKey: id)
                 residencyDirty = true
@@ -289,7 +295,7 @@ final class GPUCommand: @unchecked Sendable {
         }
         if residencyDirty { slot.residency.commit() }
         slot.commandBuffer.endCommandBuffer()
-        for wait in waits { lane.queue.waitForEvent(wait.event, value: wait.value) }
+        for wait in slot.waits { lane.queue.waitForEvent(wait.event, value: wait.value) }
         if let drawable { lane.queue.waitForDrawable(drawable) }
         let options = MTL4CommitOptions()
         options.addFeedbackHandler { [self] feedback in finished(feedback) }
@@ -304,9 +310,11 @@ final class GPUCommand: @unchecked Sendable {
 
     private func finished(_ feedback: any MTL4CommitFeedback) {
         lane.reports.record(label, feedback: feedback)
-        for handler in handlers { handler(feedback.error == nil) }
-        handlers.removeAll()
-        retained.removeAll()
+        for handler in slot.handlers { handler(feedback.error == nil) }
+        slot.handlers.removeAll(keepingCapacity: true)
+        slot.retained.removeAll(keepingCapacity: true)
+        slot.waits.removeAll(keepingCapacity: true)
+        slot.usedAllocations.removeAll(keepingCapacity: true)
         lane.recycle(slot)
     }
 }
@@ -379,7 +387,7 @@ final class ComputePass {
     private func afterPreviousStep() {
         if steps > 0 {
             encoder.barrier(afterEncoderStages: [.dispatch, .blit], beforeEncoderStages: [.dispatch, .blit],
-                            visibilityOptions: .device)
+                            visibilityOptions: [])
         }
         steps += 1
     }
@@ -415,7 +423,7 @@ final class RenderPass {
     }
 
     func endEncoding() {
-        encoder.barrier(afterStages: .fragment, beforeQueueStages: .all, visibilityOptions: .device)
+        encoder.barrier(afterStages: .fragment, beforeQueueStages: .all, visibilityOptions: [])
         encoder.endEncoding()
     }
 }

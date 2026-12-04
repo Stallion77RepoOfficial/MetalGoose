@@ -36,7 +36,6 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         var capturePixelSize: CGSize = .zero
         var renderScale: Float = 1
         var maxFPS = 0
-        var pipelineDepth = 0
         var colorSpaceName: String?
         var hdr = false
         /// The display, in CoreGraphics coordinates, whose part under the window is captured with the app's other windows
@@ -120,14 +119,9 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         return state.magnification
     }
 
-    /// Surfaces ScreenCaptureKit keeps in its pool. The pipeline holds a frame for as long as the GPU works on it, up to its
-    /// buffer depth of them at once; one more waits for a permit, one in the mailbox, and the last one delivered is kept to
-    /// tell a repeat; and the compositor needs one free to draw the next into. A pool of the buffer depth alone ran dry
-    /// whenever the GPU was busy: with each frame held for 30 ms, a pool of 3 delivered 83 frames a second and one of 2
-    /// delivered 56, where 7 and 6 delivered 111. ScreenCaptureKit takes at most eight.
-    private static func queueDepth(pipelineDepth: Int) -> Int {
-        min(8, max(3, pipelineDepth + 4))
-    }
+    /// Surfaces ScreenCaptureKit keeps in its pool: always request the maximum (8) so transient GPU spikes never
+    /// starve ScreenCaptureKit while frames sit in flight, in the mailbox, and in `lastPixelBuffer`.
+    private static let streamQueueDepth = 8
 
     private func makeConfiguration(_ snapshot: State) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
@@ -152,26 +146,24 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         if let display = snapshot.appWindowsDisplay {
             config.sourceRect = snapshot.windowFrame.offsetBy(dx: -display.minX, dy: -display.minY)
         }
-        config.queueDepth = Self.queueDepth(pipelineDepth: snapshot.pipelineDepth)
+        config.queueDepth = Self.streamQueueDepth
         config.captureResolution = .best
-        config.shouldBeOpaque = false
-        config.backgroundColor = .clear
+        // The overlay is opaque black and every shader writes alpha = 1, so WindowServer can skip alpha compositing.
+        config.shouldBeOpaque = true
+        config.backgroundColor = .black
         if let colorSpaceName = snapshot.colorSpaceName {
             config.colorSpaceName = colorSpaceName as CFString
         }
         return config
     }
 
-    func startCapture(target: CaptureTarget, maxFPS: Int,
-                      renderScale: Float, pipelineDepth: Int) async -> Bool {
+    func startCapture(target: CaptureTarget, maxFPS: Int, renderScale: Float) async -> Bool {
         await configurationGate.perform { [self] in
-            await startSerially(target: target, maxFPS: maxFPS, renderScale: renderScale,
-                                pipelineDepth: pipelineDepth)
+            await startSerially(target: target, maxFPS: maxFPS, renderScale: renderScale)
         }
     }
 
-    private func startSerially(target: CaptureTarget, maxFPS: Int,
-                               renderScale: Float, pipelineDepth: Int) async -> Bool {
+    private func startSerially(target: CaptureTarget, maxFPS: Int, renderScale: Float) async -> Bool {
         await stopSerially()
 
         do {
@@ -196,7 +188,6 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
                 state.capturePixelSize = Self.scaledSize(target.pixelSize, by: renderScale)
                 state.renderScale = renderScale
                 state.maxFPS = maxFPS
-                state.pipelineDepth = pipelineDepth
                 state.colorSpaceName = target.colorSpaceName
                 state.hdr = target.hdr
                 state.appWindowsDisplay = nil
@@ -553,7 +544,7 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
               let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else { return }
 
         let frameSize = CGSize(width: IOSurfaceGetWidth(surface), height: IOSurfaceGetHeight(surface))
-        let snapshot = state.withLockUnchecked { state -> ((@Sendable (CapturedFrame) -> Void)?, CGSize, Int, Bool, Bool,
+        let snapshot = state.withLockUnchecked { state -> ((@Sendable (CapturedFrame) -> Void)?, Int, Bool, Bool,
                                                             ContentResolution.Magnification?)? in
             if state.handoff?.stream === stream {
                 state.handoff?.latest = sampleBuffer
@@ -566,9 +557,9 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
             let testsContent = state.appWindowsDisplay == nil && state.backingScale == 2
                 && Int(frameSize.width) == Int(state.windowPixelSize.width.rounded())
                 && Int(frameSize.height) == Int(state.windowPixelSize.height.rounded())
-            return (state.onFrame, state.windowPixelSize, state.maxFPS, state.cutsNext, testsContent, magnification)
+            return (state.onFrame, state.maxFPS, state.cutsNext, testsContent, magnification)
         }
-        guard let (callback, windowPixelSize, maxFPS, cutsHere, testsContent, initialMagnification) = snapshot else { return }
+        guard let (callback, maxFPS, cutsHere, testsContent, initialMagnification) = snapshot else { return }
 
         let shouldTestContent = testsContent ? contentTracker.shouldTestNextFrame() : false
 
@@ -577,15 +568,15 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         var isSceneCut = cutsHere
         var resolvedMagnification = initialMagnification
         var magnificationChanged = false
-        if let sample = FrameSampler.sample(surface, luma: &currentLuma, testContent: shouldTestContent) {
+        let previousSurface = cutsHere ? nil : lastPixelBuffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
+        if let sample = FrameSampler.sample(surface, previous: previousSurface, lastSignature: cutsHere ? nil : lastSignature,
+                                            luma: &currentLuma, testContent: shouldTestContent) {
             if let count = sample.contentCount {
                 let updated = applyContentCount(count, of: stream)
                 magnificationChanged = updated != resolvedMagnification
                 resolvedMagnification = updated
             }
-            if !cutsHere, !magnificationChanged, sample.signature == lastSignature, let previous = lastPixelBuffer,
-               let previousSurface = CVPixelBufferGetIOSurface(previous)?.takeUnretainedValue(),
-               FrameSampler.isIdentical(surface, to: previousSurface) {
+            if !cutsHere, !magnificationChanged, sample.matchesPrevious {
                 lastPixelBuffer = pixelBuffer
                 return
             }
@@ -603,12 +594,8 @@ final class WindowCaptureManager: NSObject, SCStreamDelegate, SCStreamOutput, @u
         }
         lastPixelBuffer = pixelBuffer
 
-        // A magnified frame stands for content of half its size.
-        let native = resolvedMagnification == nil ? windowPixelSize
-            : CGSize(width: (windowPixelSize.width / 2).rounded(.down), height: (windowPixelSize.height / 2).rounded(.down))
-
         callback?(CapturedFrame(pixelBuffer: pixelBuffer, surface: surface,
                                 captureTime: CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)),
-                                isSceneCut: isSceneCut, nativePixelSize: native, magnification: resolvedMagnification))
+                                isSceneCut: isSceneCut, magnification: resolvedMagnification))
     }
 }

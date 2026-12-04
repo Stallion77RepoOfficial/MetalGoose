@@ -184,6 +184,8 @@ final class NeuralInterpolator: @unchecked Sendable {
     /// initialized", where 1920x1080 and 1708x1016 do not. A session is therefore tried with one call before it serves; a size
     /// it refuses is not asked for again, and one that failed for another reason is left alone for a while.
     private let rejected = OSAllocatedUnfairLock(initialState: [NeuralSizes.Size: CFTimeInterval]())
+    /// Sizes whose trial call already succeeded in this run: switching back to a rung skips the redundant blank-frame call.
+    private let accepted = OSAllocatedUnfairLock(initialState: Set<NeuralSizes.Size>())
     private static let retryAfterFailedTrial: CFTimeInterval = 30
 
     /// Where sessions are ended, off to the side: ending one can take seconds.
@@ -463,8 +465,23 @@ final class NeuralInterpolator: @unchecked Sendable {
         building = rig
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let session = VTFrameProcessor()
-            do { try NeuralModelCache.starting(size) { try session.startSession(configuration: configuration) } } catch {
+            let alreadyAccepted = accepted.withLock { $0.contains(size) }
+            let outcome: Result<(VTFrameProcessor, TrialResult), Error> = NeuralModelCache.starting(
+                size,
+                record: { if case .success((_, let trial)) = $0 { return trial.trial == .accepted }; return false }
+            ) {
+                let session = VTFrameProcessor()
+                do {
+                    try session.startSession(configuration: configuration)
+                } catch {
+                    return .failure(error)
+                }
+                let trial = alreadyAccepted
+                    ? TrialResult(trial: .accepted, returned: true)
+                    : Self.tryCall(on: session, with: rig.probeFrames)
+                return .success((session, trial))
+            }
+            guard case .success((let started, let result)) = outcome else {
                 queue.async { [self] in
                     guard building === rig else { return }
                     building = nil
@@ -472,8 +489,7 @@ final class NeuralInterpolator: @unchecked Sendable {
                 }
                 return
             }
-            nonisolated(unsafe) let started = session
-            let result = Self.tryCall(on: session, with: rig.probeFrames)
+            nonisolated(unsafe) let session = started
             queue.async { [self] in
                 guard result.trial == .accepted else {
                     // Not a failure of the engine: this is a size it does not take, and the others may be. Asked for again
@@ -484,15 +500,16 @@ final class NeuralInterpolator: @unchecked Sendable {
                     published.withLockUnchecked { if $0.wanted == size { $0.wanted = nil } }
                     if building === rig { building = nil }
                     retire(rig)
-                    if result.returned { Self.end(started) }
+                    if result.returned { Self.end(session) }
                     return
                 }
+                if !alreadyAccepted { accepted.withLock { _ = $0.insert(size) } }
                 // Replaced, or the size is not the one wanted any more, while it was starting.
                 guard building === rig, published.withLockUnchecked({ $0.wanted }) == size else {
-                    Self.end(started)
+                    Self.end(session)
                     return
                 }
-                rig.processor = started
+                rig.processor = session
                 building = nil
                 let before = active
                 active = rig

@@ -95,6 +95,7 @@ final class GooseEngine: @unchecked Sendable {
 
     /// Clears what the previous session left behind.
     func beginSession() {
+        NeuralModelCache.setSessionActive(true)
         // A session that ended with the overlay hidden must not begin with it still hidden.
         shared.isPresenting.withLock { $0 = true }
         capture.reset()
@@ -122,6 +123,7 @@ final class GooseEngine: @unchecked Sendable {
         capture.reset()
         capture.resetTiming()
         shared.gpu.clearResidencies()
+        NeuralModelCache.setSessionActive(false)
     }
 
     /// The entry point for captured frames, from whichever thread they arrive on.

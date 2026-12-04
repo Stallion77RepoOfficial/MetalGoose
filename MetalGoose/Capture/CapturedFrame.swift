@@ -11,9 +11,6 @@ struct CapturedFrame: @unchecked Sendable {
     let captureTime: CFTimeInterval
     /// The picture was replaced rather than moved.
     let isSceneCut: Bool
-    /// The target window's size in pixels before render scale was applied, or its content's where that is drawn at half of
-    /// them. Frame generation works at this size, so that lowering render scale cannot degrade it.
-    let nativePixelSize: CGSize
     /// How the frame's content, drawn at half the window's pixels, was magnified to them; the pipeline takes it back to the
     /// content's own size first (`ContentResolution`). Nil for a frame that is the content as it is.
     var magnification: ContentResolution.Magnification?

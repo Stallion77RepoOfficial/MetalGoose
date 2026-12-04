@@ -13,10 +13,7 @@ import Foundation
 ///   this, measured: every 2x2 block of its captured text was one colour.
 ///
 /// Both across and down. Where a picture's edges all keep to one of them, the content is had back from it exactly
-/// (`demagnifyNearest`, `demagnifyBilinear`), at a quarter of the pixels. ScreenCaptureKit asked for the content's size
-/// does not give it: at the best resolution it magnifies and makes small again (a one-pixel checkerboard at a fifteenth of
-/// its contrast), and at the nominal one it gave the content exactly where a layer was drawn at one pixel a point, but the
-/// Wine game's softened, its edges' peaks a quarter down (186 to 140), measured.
+/// (`demagnifyNearest`, `demagnifyBilinear`), at a quarter of the pixels.
 enum ContentResolution {
 
     /// How content drawn at half a window's pixels was magnified to them, which says how it is had back exactly.
@@ -45,8 +42,9 @@ enum ContentResolution {
     struct Tracker {
         static let initialInterval = 30
         static let confirmingInterval = 15
-        static let steadyInterval = 180
+        static let steadyInterval = 600
         static let cutCooldown = 15
+        static let steadyCutCooldown = 120
         static let confirmationHits = 2
 
         private(set) var magnification: Magnification?
@@ -79,7 +77,8 @@ enum ContentResolution {
                 return true
             }
             framesSinceTest += 1
-            if retestRequested && framesSinceTest >= Self.cutCooldown {
+            let activeCutCooldown = (hasVerdict && pendingVerdict == nil) ? Self.steadyCutCooldown : Self.cutCooldown
+            if retestRequested && framesSinceTest >= activeCutCooldown {
                 retestRequested = false
                 framesSinceTest = 0
                 return true
@@ -128,8 +127,7 @@ enum ContentResolution {
         }
     }
 
-    /// Rows and columns looked at: one in `stride`, so that the test costs a fixed share of the frame (2.6 to 2.9 ms for one
-    /// of 3024x1964 that is all edges, measured).
+    /// Rows and columns looked at: one in `stride`, so that the test costs a fixed share of the frame.
     private static let stride = 8
     /// How far apart neighbours are, in 8-bit steps of luma, for the place to be an edge that can tell.
     private static let edge = 24
@@ -149,25 +147,88 @@ enum ContentResolution {
         return .undecided
     }
 
+    /// Evaluates BGRA8 surfaces in a single cache-friendly row-major sweep: horizontal lines are tested on every
+    /// `stride`-th row and vertical columns are accumulated in a 4-row L1-resident ring buffer, producing
+    /// bit-identical counts without strided vertical cache misses.
     static func count(_ base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> Count {
-        evaluateLines(width: width, height: height) { x, y in
-            let p = base + y * bytesPerRow + x * 4
-            return Int(p[2]) * 54 + Int(p[1]) * 183 + Int(p[0]) * 19
-        }
-    }
-
-    /// Evaluates extended-linear float16 surfaces: edge strength and 2x2 equality use compressed perceptual
-    /// luma (matching SDR thresholds across HDR headroom), while the bilinear identity is checked in
-    /// linear light where bilinear filtering actually operates.
-    static func countFloat16(_ base: UnsafePointer<UInt16>, width: Int, height: Int, bytesPerRow: Int) -> Count {
-        let halfsPerRow = bytesPerRow / 2
-        let edgeThreshold = Float(Self.edge) / 255.0
-        let nearestPerceptualTolerance = Float(Self.nearestTolerance) / 255.0
+        guard width >= 2, height >= 2 else { return Count() }
+        let edge = Self.edge * 256
+        let bilinearTolerance = Self.tolerance * 256
+        let nearestTolerance = Self.nearestTolerance * 256
+        let colCount = (width + stride - 1) / stride
+        let maxVerticalY = height >= 6 ? (height / 2 - 1) * 2 : 0
+        let horizPairs = max(0, width / 2 - 2)
         var count = Count()
 
         @inline(__always)
-        func lumaPair(_ x: Int, _ y: Int) -> (linear: Float, perceptual: Float) {
-            let p = base + y * halfsPerRow + x * 4
+        func bgraLuma(_ rawRow: UnsafeRawPointer, _ x: Int) -> Int {
+            let px = rawRow.loadUnaligned(fromByteOffset: x * 4, as: UInt32.self)
+            return Int((px >> 16) & 0xFF) * 54 + Int((px >> 8) & 0xFF) * 183 + Int(px & 0xFF) * 19
+        }
+
+        withUnsafeTemporaryAllocation(of: Int.self, capacity: width) { rowBuf in
+            withUnsafeTemporaryAllocation(of: Int.self, capacity: colCount * 4) { ringBuf in
+                let rawBase = UnsafeRawPointer(base)
+                for y in 0..<height {
+                    let rowPtr = rawBase + y * bytesPerRow
+                    let doHoriz = (y % stride) == 0
+                    let needVert = y >= 1 && y <= maxVerticalY
+
+                    if doHoriz {
+                        for x in 0..<width { rowBuf[x] = bgraLuma(rowPtr, x) }
+                        if horizPairs > 0 {
+                            for i in 1..<(width / 2 - 1) {
+                                let l0 = rowBuf[2 * i - 1], l1 = rowBuf[2 * i], l2 = rowBuf[2 * i + 1], l3 = rowBuf[2 * i + 2]
+                                if max(abs(l1 - l0), abs(l2 - l1), abs(l3 - l2)) < edge { continue }
+                                count.edges += 1
+                                if abs((3 * l2 - l3) - (3 * l1 - l0)) > bilinearTolerance { count.breaks += 1 }
+                                if abs(l2 - l1) > nearestTolerance { count.nearestBreaks += 1 }
+                            }
+                        }
+                        if needVert {
+                            let slotOffset = (y & 3) * colCount
+                            for c in 0..<colCount { ringBuf[slotOffset + c] = rowBuf[c * stride] }
+                        }
+                    } else if needVert {
+                        let slotOffset = (y & 3) * colCount
+                        for c in 0..<colCount { ringBuf[slotOffset + c] = bgraLuma(rowPtr, c * stride) }
+                    }
+
+                    if y >= 4, (y & 1) == 0, y <= maxVerticalY {
+                        let o0 = ((y - 3) & 3) * colCount
+                        let o1 = ((y - 2) & 3) * colCount
+                        let o2 = ((y - 1) & 3) * colCount
+                        let o3 = (y & 3) * colCount
+                        for c in 0..<colCount {
+                            let l0 = ringBuf[o0 + c], l1 = ringBuf[o1 + c], l2 = ringBuf[o2 + c], l3 = ringBuf[o3 + c]
+                            if max(abs(l1 - l0), abs(l2 - l1), abs(l3 - l2)) < edge { continue }
+                            count.edges += 1
+                            if abs((3 * l2 - l3) - (3 * l1 - l0)) > bilinearTolerance { count.breaks += 1 }
+                            if abs(l2 - l1) > nearestTolerance { count.nearestBreaks += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        return count
+    }
+
+    /// Evaluates extended-linear float16 surfaces in a single cache-friendly row-major sweep: edge strength and 2x2
+    /// equality use compressed perceptual luma (matching SDR thresholds across HDR headroom), while the bilinear
+    /// identity is checked in linear light where bilinear filtering actually operates.
+    static func countFloat16(_ base: UnsafePointer<UInt16>, width: Int, height: Int, bytesPerRow: Int) -> Count {
+        guard width >= 2, height >= 2 else { return Count() }
+        let halfsPerRow = bytesPerRow / 2
+        let edgeThreshold = Float(Self.edge) / 255.0
+        let nearestPerceptualTolerance = Float(Self.nearestTolerance) / 255.0
+        let colCount = (width + stride - 1) / stride
+        let maxVerticalY = height >= 6 ? (height / 2 - 1) * 2 : 0
+        let horizPairs = max(0, width / 2 - 2)
+        var count = Count()
+
+        @inline(__always)
+        func lumaPair(_ row: UnsafePointer<UInt16>, _ x: Int) -> (linear: Float, perceptual: Float) {
+            let p = row + x * 4
             let r = Float(Float16(bitPattern: p[0]))
             let g = Float(Float16(bitPattern: p[1]))
             let b = Float(Float16(bitPattern: p[2]))
@@ -177,74 +238,78 @@ enum ContentResolution {
             return (linear, perceptual)
         }
 
-        func test(_ linear: UnsafeBufferPointer<Float>, _ perceptual: UnsafeBufferPointer<Float>, length: Int) {
-            for i in 1..<(length / 2 - 1) {
-                let p0 = perceptual[2 * i - 1], p1 = perceptual[2 * i], p2 = perceptual[2 * i + 1], p3 = perceptual[2 * i + 2]
-                guard max(abs(p1 - p0), abs(p2 - p1), abs(p3 - p2)) >= edgeThreshold else { continue }
-                count.edges += 1
+        withUnsafeTemporaryAllocation(of: Float.self, capacity: width * 2) { rowBuf in
+            withUnsafeTemporaryAllocation(of: Float.self, capacity: colCount * 8) { ringBuf in
+                let linRow = rowBuf.baseAddress!
+                let percRow = linRow + width
+                let linRing = ringBuf.baseAddress!
+                let percRing = linRing + colCount * 4
 
-                let y0 = linear[2 * i - 1], y1 = linear[2 * i], y2 = linear[2 * i + 1], y3 = linear[2 * i + 2]
-                let bilinearTol = max(0.015 as Float, 0.03 * max(max(y0, y1), max(y2, y3)))
-                if abs((3.0 * y2 - y3) - (3.0 * y1 - y0)) > bilinearTol { count.breaks += 1 }
+                for y in 0..<height {
+                    let rowPtr = base + y * halfsPerRow
+                    let doHoriz = (y % stride) == 0
+                    let needVert = y >= 1 && y <= maxVerticalY
 
-                let nearestLinearTol = max(0.004 as Float, 0.01 * max(y1, y2))
-                if abs(p2 - p1) > nearestPerceptualTolerance && abs(y2 - y1) > nearestLinearTol {
-                    count.nearestBreaks += 1
-                }
-            }
-        }
+                    if doHoriz {
+                        for x in 0..<width {
+                            let pair = lumaPair(rowPtr, x)
+                            linRow[x] = pair.linear
+                            percRow[x] = pair.perceptual
+                        }
+                        if horizPairs > 0 {
+                            for i in 1..<(width / 2 - 1) {
+                                let p0 = percRow[2 * i - 1], p1 = percRow[2 * i], p2 = percRow[2 * i + 1], p3 = percRow[2 * i + 2]
+                                if max(abs(p1 - p0), abs(p2 - p1), abs(p3 - p2)) < edgeThreshold { continue }
+                                count.edges += 1
 
-        let capacity = max(width, height)
-        var linearLine = [Float](repeating: 0, count: capacity)
-        var perceptualLine = [Float](repeating: 0, count: capacity)
-        linearLine.withUnsafeMutableBufferPointer { lin in
-            perceptualLine.withUnsafeMutableBufferPointer { perc in
-                for y in Swift.stride(from: 0, to: height, by: stride) {
-                    for x in 0..<width {
-                        let pair = lumaPair(x, y)
-                        lin[x] = pair.linear
-                        perc[x] = pair.perceptual
+                                let y0 = linRow[2 * i - 1], y1 = linRow[2 * i], y2 = linRow[2 * i + 1], y3 = linRow[2 * i + 2]
+                                let bilinearTol = max(0.015 as Float, 0.03 * max(max(y0, y1), max(y2, y3)))
+                                if abs((3.0 * y2 - y3) - (3.0 * y1 - y0)) > bilinearTol { count.breaks += 1 }
+
+                                let nearestLinearTol = max(0.004 as Float, 0.01 * max(y1, y2))
+                                if abs(p2 - p1) > nearestPerceptualTolerance && abs(y2 - y1) > nearestLinearTol {
+                                    count.nearestBreaks += 1
+                                }
+                            }
+                        }
+                        if needVert {
+                            let slotOffset = (y & 3) * colCount
+                            for c in 0..<colCount {
+                                let x = c * stride
+                                linRing[slotOffset + c] = linRow[x]
+                                percRing[slotOffset + c] = percRow[x]
+                            }
+                        }
+                    } else if needVert {
+                        let slotOffset = (y & 3) * colCount
+                        for c in 0..<colCount {
+                            let pair = lumaPair(rowPtr, c * stride)
+                            linRing[slotOffset + c] = pair.linear
+                            percRing[slotOffset + c] = pair.perceptual
+                        }
                     }
-                    test(UnsafeBufferPointer(lin), UnsafeBufferPointer(perc), length: width)
-                }
-                for x in Swift.stride(from: 0, to: width, by: stride) {
-                    for y in 0..<height {
-                        let pair = lumaPair(x, y)
-                        lin[y] = pair.linear
-                        perc[y] = pair.perceptual
-                    }
-                    test(UnsafeBufferPointer(lin), UnsafeBufferPointer(perc), length: height)
-                }
-            }
-        }
-        return count
-    }
 
-    private static func evaluateLines(width: Int, height: Int, lumaAt: (Int, Int) -> Int) -> Count {
-        let edge = Self.edge * 256
-        let bilinearTolerance = Self.tolerance * 256
-        let nearestTolerance = Self.nearestTolerance * 256
-        var count = Count()
-        // Content pixel i covers the picture's 2i and 2i+1; the first and the last are left out, where the magnification
-        // clamps at the edge of the content.
-        func test(_ line: UnsafeBufferPointer<Int>) {
-            for i in 1..<(line.count / 2 - 1) {
-                let l0 = line[2 * i - 1], l1 = line[2 * i], l2 = line[2 * i + 1], l3 = line[2 * i + 2]
-                guard max(abs(l1 - l0), abs(l2 - l1), abs(l3 - l2)) >= edge else { continue }
-                count.edges += 1
-                if abs((3 * l2 - l3) - (3 * l1 - l0)) > bilinearTolerance { count.breaks += 1 }
-                if abs(l2 - l1) > nearestTolerance { count.nearestBreaks += 1 }
-            }
-        }
-        var line = [Int](repeating: 0, count: max(width, height))
-        line.withUnsafeMutableBufferPointer { buffer in
-            for y in Swift.stride(from: 0, to: height, by: stride) {
-                for x in 0..<width { buffer[x] = lumaAt(x, y) }
-                test(UnsafeBufferPointer(rebasing: buffer[0..<width]))
-            }
-            for x in Swift.stride(from: 0, to: width, by: stride) {
-                for y in 0..<height { buffer[y] = lumaAt(x, y) }
-                test(UnsafeBufferPointer(rebasing: buffer[0..<height]))
+                    if y >= 4, (y & 1) == 0, y <= maxVerticalY {
+                        let o0 = ((y - 3) & 3) * colCount
+                        let o1 = ((y - 2) & 3) * colCount
+                        let o2 = ((y - 1) & 3) * colCount
+                        let o3 = (y & 3) * colCount
+                        for c in 0..<colCount {
+                            let p0 = percRing[o0 + c], p1 = percRing[o1 + c], p2 = percRing[o2 + c], p3 = percRing[o3 + c]
+                            if max(abs(p1 - p0), abs(p2 - p1), abs(p3 - p2)) < edgeThreshold { continue }
+                            count.edges += 1
+
+                            let y0 = linRing[o0 + c], y1 = linRing[o1 + c], y2 = linRing[o2 + c], y3 = linRing[o3 + c]
+                            let bilinearTol = max(0.015 as Float, 0.03 * max(max(y0, y1), max(y2, y3)))
+                            if abs((3.0 * y2 - y3) - (3.0 * y1 - y0)) > bilinearTol { count.breaks += 1 }
+
+                            let nearestLinearTol = max(0.004 as Float, 0.01 * max(y1, y2))
+                            if abs(p2 - p1) > nearestPerceptualTolerance && abs(y2 - y1) > nearestLinearTol {
+                                count.nearestBreaks += 1
+                            }
+                        }
+                    }
+                }
             }
         }
         return count

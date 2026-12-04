@@ -14,8 +14,6 @@ struct MotionField {
     let timestamp: CFTimeInterval
     /// The slot the field is in, held by every command buffer that reads it until that has run.
     let lease: BufferLease
-    /// Where on the capture lane the field is written (`GPULane.submitted`).
-    let written: UInt64
     let validity: WorkValidity
 }
 
@@ -420,11 +418,13 @@ final class MotionPipeline: @unchecked Sendable {
         let height = min(field.height, analysis.vectorHeight)
         guard let lease = slotLeases.acquire() else { return }
         let index = lease.index
+        // Encode motion post-processing onto `gpu.interpolation` (never `gpu.capture`) so it cannot block
+        // incoming capture command buffers and naturally orders ahead of MetalFX interpolation on the same lane.
         guard let raw = gpu.ensureTexture(&slots[index].raw, width: width, height: height, pixelFormat: .rg16Float),
               let vectors = gpu.ensureTexture(&slots[index].vectors, width: width, height: height,
                                               pixelFormat: .rg16Float),
               let global = ensureGlobalBuffer(&slots[index].global),
-              let command = gpu.capture.makeCommand("MetalGoose motion field"),
+              let command = gpu.interpolation.makeCommand("MetalGoose motion field"),
               let encoder = command.makeComputePass() else { return }
 
         // A compute copy rather than a blit, because the field has to be scaled on the way in and a
@@ -461,8 +461,8 @@ final class MotionPipeline: @unchecked Sendable {
         command.onCompleted { succeeded in
             if !succeeded { validity.invalidate() }
         }
-        let written = command.commit()
+        command.commit()
 
-        onField?(MotionField(vectors: vectors, timestamp: timestamp, lease: lease, written: written, validity: validity))
+        onField?(MotionField(vectors: vectors, timestamp: timestamp, lease: lease, validity: validity))
     }
 }

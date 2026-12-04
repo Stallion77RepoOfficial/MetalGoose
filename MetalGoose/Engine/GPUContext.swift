@@ -92,9 +92,9 @@ final class GPUContext: @unchecked Sendable {
     static func make() -> Result<GPUContext, MGError> {
         guard let device = MTLCreateSystemDefaultDevice() else { return .failure(.metalDeviceUnavailable) }
         let reports = GPUReports()
-        guard let capture = GPULane(device: device, label: "capture", reports: reports),
-              let interpolation = GPULane(device: device, label: "interpolation", reports: reports),
-              let render = GPULane(device: device, label: "render", reports: reports) else {
+        guard let capture = GPULane(device: device, label: "capture", reports: reports, signalsProgress: true),
+              let interpolation = GPULane(device: device, label: "interpolation", reports: reports, signalsProgress: true),
+              let render = GPULane(device: device, label: "render", reports: reports, signalsProgress: false) else {
             return .failure(.commandQueueUnavailable)
         }
         // A subprocess does not have Xcode's app-bundle default-library lookup. The build helper

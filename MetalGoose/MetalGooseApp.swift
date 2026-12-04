@@ -5,21 +5,26 @@ struct MetalGooseApp: App {
     @NSApplicationDelegateAdaptor(MetalGooseAppDelegate.self) private var appDelegate
     @StateObject private var settings = CaptureSettings.shared
     @StateObject private var permissions: PermissionManager
+    @StateObject private var modelPrecompiler: NeuralModelPrecompiler
     /// Owned here rather than by the window: the session, the overlay and the global shortcut all
     /// have to outlive it. Closing the window with Cmd+W must not tear down a running capture.
     @StateObject private var controller: ScalingController
 
     init() {
         let permissions = PermissionManager()
+        let modelPrecompiler = NeuralModelPrecompiler()
         _permissions = StateObject(wrappedValue: permissions)
-        _controller = StateObject(wrappedValue: ScalingController(settings: .shared, permissions: permissions))
+        _modelPrecompiler = StateObject(wrappedValue: modelPrecompiler)
+        _controller = StateObject(wrappedValue: ScalingController(settings: .shared, permissions: permissions,
+                                                                  modelPrecompiler: modelPrecompiler))
     }
 
     var body: some Scene {
         // One session and one alert state need one presentation owner. WindowGroup
         // creates additional hosts for the same alerts, including restored windows.
         Window("MetalGoose", id: "main") {
-            ContentView(settings: settings, permissions: permissions, controller: controller)
+            ContentView(settings: settings, permissions: permissions,
+                        modelPrecompiler: modelPrecompiler, controller: controller)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 900, height: 600)
@@ -49,11 +54,4 @@ final class MetalGooseAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static let quitGrace: TimeInterval = 5
-
-    /// The Neural Engine's models — the ten shapes VideoProcessing ships and the sizes used before — are built while nothing is
-    /// being scaled yet, where the system does not have them: a session that waits for one begins without its images
-    /// (`NeuralModelCache`).
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NeuralModelCache.buildAtLaunch()
-    }
 }

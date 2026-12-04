@@ -15,9 +15,8 @@ final class BackendApplication: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = session
         session.registerHotkeys()
-        // The Neural Engine's models are built while nothing is being scaled yet, where the system does not have them:
-        // a session that waits for one begins without its images (`NeuralModelCache`).
-        NeuralModelCache.buildAtLaunch()
+        // Build only models missing for the current macOS build while idle; pauses automatically when scaling starts.
+        NeuralModelCache.buildMissingAtLaunch()
         for value in [SIGINT, SIGTERM] {
             signal(value, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: value, queue: .main)

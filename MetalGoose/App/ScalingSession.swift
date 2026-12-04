@@ -132,8 +132,7 @@ final class ScalingSession {
         defer { isStarting = false }
 
         let started = await capture.startCapture(target: captureTarget, maxFPS: displayRate.maximum,
-                                                 renderScale: upscaling ? settings.renderScale.multiplier : 1.0,
-                                                 pipelineDepth: settings.bufferCount)
+                                                 renderScale: upscaling ? settings.renderScale.multiplier : 1.0)
         guard started, !didStopDuringStart else {
             let error = stopErrorDuringStart ?? capture.lastError ?? MGError("MG-CAP-002", String(localized: "Unknown capture error."))
             await capture.stopCapture()

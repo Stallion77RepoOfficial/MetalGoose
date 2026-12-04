@@ -57,8 +57,6 @@ final class CapturePipeline: @unchecked Sendable {
     private static let poolDepth = FrameRing.capacity + GooseEngine.maxInFlight
     private var historyTextures = [(any MTLTexture)?](repeating: nil, count: CapturePipeline.poolDepth)
     private var historySlots = BufferLeasePool(capacity: CapturePipeline.poolDepth)
-    private var restoreTexture: (any MTLTexture)?
-    private var restoreScaler: (any MTL4FXSpatialScaler)?
     /// A capture's content at its own size, where it was drawn at half the window's pixels.
     private var contentTexture: (any MTLTexture)?
     private var cropTexture: (any MTLTexture)?
@@ -207,8 +205,6 @@ final class CapturePipeline: @unchecked Sendable {
     }
 
     private func resetState(resetCounters: Bool = true) {
-        restoreTexture = nil
-        restoreScaler = nil
         cropTexture = nil
         contentTexture = nil
         sharpenTexture = nil
@@ -290,34 +286,16 @@ final class CapturePipeline: @unchecked Sendable {
         let demagHeight = frame.magnification != nil ? input.height / 2 : input.height
 
         // ScreenCaptureKit delivers the render resolution directly and the spatial upscale runs once
-        // per presented frame, so the capture path only sharpens and anti-aliases before the frame
-        // enters the ring, at the reduced size. Generation works on the capture as it is: bringing it
-        // back to the window's size first was measured to add nothing for MetalFX, and costs a MetalFX
-        // pass per capture and every later stage at four times the pixels. Only the Neural Engine takes
-        // the window's own size, when that fits it (`CaptureRestore`).
-        //
-        // Sharpening the capture before MetalFX, rather than MetalFX's output, was measured (luma PSNR
-        // against the original, 24 photos and 4 drawn interfaces reduced by area and by point and brought
-        // back by MetalFX, at each Sharpening strength): 0.07 to 0.21 dB closer on interface and text, and
-        // up to 0.21 dB further on photos. It is also one pass at the capture's size a capture, where after
-        // MetalFX it would be one at the screen's size for every image presented.
-        let native = frame.nativePixelSize
-        let isReduced = native.width >= CGFloat(demagWidth) + 1 && native.height >= CGFloat(demagHeight) + 1
-        // What the Neural Engine is given whole is even in both dimensions, because its chroma planes are half-size. A
-        // window or a capture that is odd in one is taken one pixel short: a restored frame is made that much smaller, and
-        // a capture is cropped by it where what is left fits. A frame that is larger than the Neural Engine takes is not
-        // cropped: it is shrunk to what it takes, whatever its parity.
-        let windowWidth = (isReduced ? Int(native.width) : demagWidth) & ~1
-        let windowHeight = (isReduced ? Int(native.height) : demagHeight) & ~1
-        let neuralEngineFitsWindow = !isHDR && generates && NeuralInterpolator.supports(width: windowWidth, height: windowHeight)
-        let restores = CaptureRestore.isRestored(upscaling: config.upscaling, generating: generates, isReduced: isReduced,
-                                                 neuralEngineFitsWindow: neuralEngineFitsWindow)
+        // per presented frame on the render lane, so Render Scale genuinely reduces pixel count across
+        // sharpening, anti-aliasing, 4:2:0 conversion, and stability blending without a second MetalFX pass.
+        // What the Neural Engine is given whole is even in both dimensions, because its chroma planes are half-size;
+        // a capture with an odd dimension is cropped by one pixel when what is left fits.
         let evenWidth = demagWidth & ~1
         let evenHeight = demagHeight & ~1
-        let crops = !isHDR && !restores && generates && (evenWidth != demagWidth || evenHeight != demagHeight)
+        let crops = !isHDR && generates && (evenWidth != demagWidth || evenHeight != demagHeight)
             && NeuralInterpolator.supports(width: evenWidth, height: evenHeight)
-        let width = restores ? windowWidth : (crops ? evenWidth : demagWidth)
-        let height = restores ? windowHeight : (crops ? evenHeight : demagHeight)
+        let width = crops ? evenWidth : demagWidth
+        let height = crops ? evenHeight : demagHeight
 
         let size = CGSize(width: width, height: height)
         if size != processedSize || format != processedFormat {
@@ -357,7 +335,7 @@ final class CapturePipeline: @unchecked Sendable {
         var working = input
 
         if let magnification = frame.magnification {
-            let directToHistory = !crops && !restores && !sharpens && !antiAliases
+            let directToHistory = !crops && !sharpens && !antiAliases
             guard let destination = directToHistory
                 ? history
                 : gpu.ensureTexture(&contentTexture, width: demagWidth, height: demagHeight, pixelFormat: format),
@@ -385,24 +363,6 @@ final class CapturePipeline: @unchecked Sendable {
             }
             pass.copy(from: working, size: MTLSize(width: width, height: height, depth: 1), to: cropped)
             working = cropped
-        }
-
-        if restores {
-            let destination: MTLTexture?
-            if sharpens || antiAliases {
-                destination = gpu.ensureTexture(&restoreTexture, width: width, height: height, pixelFormat: format, usage: targetUsage)
-            } else {
-                destination = history
-            }
-            guard let destination,
-                  let scaler = gpu.ensureSpatialScaler(&restoreScaler, inputWidth: working.width, inputHeight: working.height,
-                                                       outputWidth: width, outputHeight: height, pixelFormat: format) else {
-                shared.errors.report(.spatialScalerFailed)
-                drop(command, isSceneCut: isSceneCut)
-                return
-            }
-            gpu.encodeUpscale(scaler, from: working, to: destination, on: command)
-            working = destination
         }
 
         if sharpens {
